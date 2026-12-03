@@ -5,3 +5,5 @@ __pycache__/
 data/
 *.py[cod]
 keys/**
+firmware/cyd/.pio/
+firmware/cyd/include/ifs_device_config.h

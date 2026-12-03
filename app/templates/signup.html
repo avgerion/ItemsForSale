@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Register · Items for Sale</title>
+  <style>
+    body { font: 16px system-ui, sans-serif; background: #f5f6f8; color: #20252d; margin: 0; padding: 20px; }
+    main { max-width: 390px; margin: 5vh auto; padding: 28px; background: white; border-radius: 12px; }
+    label { display: block; margin-top: 16px; }
+    input, button { box-sizing: border-box; width: 100%; min-height: 44px; margin-top: 6px; font: inherit; }
+    button { margin-top: 20px; background: #41644a; color: white; border: 0; border-radius: 6px; }
+    [role=alert] { color: #963d36; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Create an account</h1>
+    <p>Enter the single-use invitation supplied by the server owner.</p>
+    __ERROR__
+    <form action="/signup" method="post">
+      <input type="hidden" name="csrf_token" value="__CSRF_TOKEN__">
+      <label>Invitation <input name="invitation" autocomplete="off" required></label>
+      <label>Username <input name="username" autocomplete="username" minlength="3" maxlength="40" required></label>
+      <label>Password <input name="password" type="password" autocomplete="new-password" minlength="14" maxlength="1024" required></label>
+      <button type="submit">Create account</button>
+    </form>
+    <p><a href="/login">Sign in</a></p>
+  </main>
+</body>
+</html>

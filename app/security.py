@@ -52,10 +52,8 @@ def verify_password(password: str, encoded: str) -> bool:
 
 def configured_users() -> dict[str, str]:
     raw_users = os.environ.get("INVENTORY_USERS", "")
-    if not raw_users:
-        return {}
     try:
-        users = json.loads(raw_users)
+        users = json.loads(raw_users) if raw_users else {}
     except json.JSONDecodeError as exc:
         raise RuntimeError("INVENTORY_USERS must be a JSON object of usernames to password hashes") from exc
     if not isinstance(users, dict) or any(
@@ -63,6 +61,12 @@ def configured_users() -> dict[str, str]:
         for username, password_hash in users.items()
     ):
         raise RuntimeError("INVENTORY_USERS must map usernames to encoded password hashes")
+    with connect_db() as connection:
+        rows = connection.execute("SELECT username, password_hash FROM user_accounts").fetchall()
+    for row in rows:
+        if any(username.casefold() == row["username"].casefold() for username in users):
+            raise RuntimeError("A configured username conflicts with a registered account")
+        users[row["username"]] = row["password_hash"]
     return users
 
 

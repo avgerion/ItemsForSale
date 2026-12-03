@@ -107,6 +107,18 @@ Create a small, phone-friendly inventory app for retail-return items. The owner 
 
 **Exit:** A seller can label inventory and record a partial or complete sale without an external barcode service.
 
+### 6. Electronic labels and account invitations
+
+- [x] Keep prices manual; atomically mark assigned displays for update when display-relevant item fields change.
+- [x] Add an authenticated, workspace-scoped display service and a single-display CYD firmware prototype using outbound HTTPS and version acknowledgements.
+- [x] Add display registration, item assignment, revocation, and status controls; retain pending updates across restarts.
+- [x] Add invitation-only seller signup alongside existing configuration-managed accounts.
+- [ ] Verify the CYD firmware on the intended physical board and measure reliability and Raspberry Pi load with the target number of displays.
+- [ ] Add password recovery, login rate limiting, and self-service helper management before broadening access.
+- [ ] Select compatible BLE hardware and implement multi-display access-point commissioning and transport.
+
+**Exit:** A seller can manually change a price and verify the corresponding physical display updates; offline or unacknowledged displays remain visibly flagged.
+
 ## First implementation slice
 
 Start with Milestone 1. Keep the first slice manual: an authenticated user can add an item, attach photos, set its condition and asking price, publish it, and find it through that user's public catalog. An agent relationship grants only the explicitly configured owner's workspace. This validates the data model and buyer experience before adding AI or paid/external integrations.

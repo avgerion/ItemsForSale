@@ -77,9 +77,36 @@ CREATE TABLE IF NOT EXISTS sale_events (
     CHECK (ends_at > starts_at)
 );
 
+CREATE TABLE IF NOT EXISTS esl_devices (
+    id TEXT PRIMARY KEY,
+    owner_username TEXT NOT NULL,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    item_id TEXT REFERENCES items(id) ON DELETE SET NULL,
+    desired_version INTEGER NOT NULL DEFAULT 1,
+    delivered_version INTEGER NOT NULL DEFAULT 0,
+    displayed_version INTEGER NOT NULL DEFAULT 0,
+    last_seen_at INTEGER,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_esl_owner ON esl_devices(owner_username);
+CREATE INDEX IF NOT EXISTS idx_esl_item ON esl_devices(item_id);
+
 CREATE TABLE IF NOT EXISTS admin_sessions (
     session_id_hash TEXT PRIMARY KEY,
     username TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_accounts (
+    username TEXT PRIMARY KEY COLLATE NOCASE,
+    password_hash TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS account_invitations (
+    token_hash TEXT PRIMARY KEY,
     expires_at INTEGER NOT NULL
 );
 
@@ -236,6 +263,28 @@ def initialize_database() -> None:
         )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_events_owner_start ON sale_events(owner_username, starts_at)"
+        )
+        connection.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS esl_item_update
+            AFTER UPDATE OF name, condition, asking_price_cents, availability ON items
+            WHEN OLD.name != NEW.name OR OLD.condition != NEW.condition
+              OR OLD.asking_price_cents != NEW.asking_price_cents OR OLD.availability != NEW.availability
+            BEGIN
+                UPDATE esl_devices SET desired_version = desired_version + 1
+                WHERE item_id = NEW.id AND owner_username = NEW.owner_username;
+            END
+            """
+        )
+        connection.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS esl_item_delete
+            BEFORE DELETE ON items
+            BEGIN
+                UPDATE esl_devices SET item_id = NULL, desired_version = desired_version + 1
+                WHERE item_id = OLD.id AND owner_username = OLD.owner_username;
+            END
+            """
         )
     purge_expired_intakes()
 

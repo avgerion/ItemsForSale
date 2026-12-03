@@ -37,6 +37,8 @@ INVENTORY_AGENT_OWNERS={}
 
 Do not commit `.env`. Each username is a separate inventory workspace. Before upgrading an existing database, stop the app and make a database/photo backup. Existing inventory is assigned to `INVENTORY_DEFAULT_OWNER` the first time the ownership migration runs; set it to the account that should keep the current inventory before starting the updated app. Keep owner usernames stable because they identify workspace ownership.
 
+The default owner can also create a single-use, 24-hour code in **Account invitations**. Share the code privately; the recipient enters it at `/signup` to create a separate workspace. New accounts are stored in SQLite with password hashes; existing `.env` accounts continue to work. A registered username must not also be added to `INVENTORY_USERS`. This initial invitation flow does not provide password reset, email verification, self-service helper management, or login rate limiting. Do not treat it as ready for unrestricted public signup or a large shared service.
+
 To grant an agent access to another account's workspace, give the agent their own entry in `INVENTORY_USERS`, then map that account to one or more owner usernames. For example, `INVENTORY_AGENT_OWNERS={"helper":["owner"]}` gives `helper` view and edit access to `owner`'s workspace. A user can select their own or a granted workspace in the management page. These grants are configuration-managed, not self-service, and take effect after restarting the server. Do not use the same login for separate people.
 
 Public listings are separate by workspace: the root catalog shows the default owner, and each configured account has a page at `/catalog/<username>`. Only that workspace's explicitly published listings, selected product photos, and sale events appear there. Admin records, staged intake photos, private photos, notes, and storage locations remain private to the owner and configured agents. Backups downloaded or saved from the management page contain only the selected workspace's records and associated photos. Category names are scoped to each workspace.
@@ -118,6 +120,22 @@ In **Scan sale**, use the camera to scan an inventory QR label live when the bro
 
 Review the item, choose available or reserved stock, enter the quantity sold, and confirm. An item with remaining available units stays in the public catalog; a depleted or sold listing does not. Re-scan if inventory changed before confirmation. An already-open public catalog is a snapshot and needs a refresh to reflect sales. The printed price is a snapshot too: reprint labels after a price change.
 
+### Electronic labels: CYD prototype
+
+For the API contract, device polling, and error handling, see [Electronic shelf label API](./ESL-API.md).
+
+Prices remain manual; there is no automatic markdown. **Electronic labels** creates a device credential and assigns one display to an item. The credential is shown once; copy it privately into the device configuration. It is not shown again. An owner or authorized helper may manage displays in the selected workspace. Revoking a device immediately invalidates its credential, but cannot clear its screen: clear the screen physically.
+
+The ESL API runs with the existing FastAPI server. Item name, condition, asking price and availability changes atomically advance a display version in SQLite; unlinking or deleting an item requests a blank/unassigned display. The CYD keeps an outbound HTTPS long poll open; the prototype checks for new versions approximately once per second and retries failures after five seconds. Pending changes survive server restarts and coalesce to the latest state. The device reports the version after it draws the screen. **Refresh status** shows `pending`, `updated`, `offline`, or `failed`; an offline or disconnected screen can retain an old price. Check physical displays at checkout. An acknowledgement indicates firmware drawing, not independent verification of the display hardware. Measure Raspberry Pi load before deploying many displays.
+
+The prototype targets an ESP32-2432S028R with an ILI9341 display and the pins in `firmware/cyd/platformio.ini`. Board variants differ; verify the wiring and display before use. To build and flash with PlatformIO:
+
+1. Copy `firmware/cyd/include/ifs_device_config.example.h` to `firmware/cyd/include/ifs_device_config.h`. Set Wi-Fi credentials, the server's public `https://` base URL, the one-time device credential, and the trusted PEM CA certificate for that server. The configuration is ignored by Git; the firmware image also contains these secrets, so protect the board and build files.
+2. Install PlatformIO Core in a suitable Python environment, then from the repository root run `pio run -d firmware\cyd` and `pio run -d firmware\cyd -t upload`. Use `pio device monitor -d firmware\cyd` for non-secret error messages.
+3. Assign the display to an item, wait for the connection and refresh its status. Change the item's price and verify the actual screen. The board needs network access to the HTTPS server and an NTP server for certificate validation. It does not expose an inbound device API.
+
+Production device connections require HTTPS with a trusted certificate. `ESL_ALLOW_INSECURE_HTTP=1` is available only in development for local API tests; never use real credentials over HTTP. Configure the production reverse proxy to forward the HTTPS scheme only from trusted proxies. The service currently supports one display per device credential; a multi-display BLE access point, BLE commissioning, and a hardware-verified CYD release remain future work.
+
 ### Assisted intake and provider integrations
 
 Use **Assisted intake** to stage product, package, or barcode photos and manually enter/correct a UPC or manufacturer part number (MPN) before creating an inventory item. MPN is separate from Model. Staged photos stay on the server, are only available to signed-in admins, and expire after 48 hours. Discarding an intake deletes its staged photos.
@@ -156,6 +174,8 @@ The signed-in admin workspace has a **Backups** page:
 - **Save / replace server backup** writes a workspace-specific ZIP, such as `items-for-sale-owner-backup.zip`, to the directory configured by `INVENTORY_BACKUP_DIR`. Set this to a directory on the mounted USB drive (for example, `/mnt/inventory-backups` on Raspberry Pi OS). The app does not create the directory or verify that its filesystem is mounted, so verify the USB mount before saving. The app user needs write access. Each save replaces that workspace's previous archive atomically; copy older versions elsewhere if you want history.
 
 Each archive contains a workspace-scoped `inventory.sqlite3`, its associated `uploads/` and `intake/` photos, and `backup-info.json`. Replacing the live database with a workspace archive restores only that user and removes other users' records; do not do this for a multi-user restore. For full multi-user recovery, back up the complete server data directory as described in [the Raspberry Pi deployment guide](./RASPBERRY-PI-DEPLOYMENT.md). Back up regularly and verify restoration periodically. A USB drive attached to the same server is convenient but is not off-site disaster recovery; keep another copy somewhere separate.
+
+Workspace-scoped archives exclude registered accounts, invitations, and electronic-label records and credentials. Recreate device credentials after a workspace restore. Full-server backups contain account password hashes and device token hashes and must be protected as private data.
 
 ## Inventory behavior
 

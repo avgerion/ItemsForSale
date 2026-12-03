@@ -97,8 +97,12 @@ def save_server_backup(backup_dir: Path, *, owner_username: str | None = None) -
 
 def _scope_snapshot(connection: sqlite3.Connection, owner_username: str) -> None:
     connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA secure_delete = ON")
     with connection:
         connection.execute("DELETE FROM admin_sessions")
+        connection.execute("DELETE FROM esl_devices")
+        connection.execute("DELETE FROM account_invitations")
+        connection.execute("DELETE FROM user_accounts")
         connection.execute(
             "DELETE FROM item_price_evidence WHERE item_id NOT IN (SELECT id FROM items WHERE owner_username = ?)",
             (owner_username,),
@@ -126,6 +130,7 @@ def _scope_snapshot(connection: sqlite3.Connection, owner_username: str) -> None
             "DELETE FROM categories WHERE id NOT IN (SELECT category_id FROM items)"
         )
     connection.commit()
+    connection.execute("VACUUM")
 
 
 def _safe_owner_name(owner_username: str | None) -> str:

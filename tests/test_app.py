@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import re
 import sqlite3
 import tarfile
+import threading
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -69,6 +71,189 @@ def create_item(client: TestClient, headers: dict, **overrides) -> dict:
     response = client.post("/api/admin/items", json=item, headers=headers)
     assert response.status_code == 201, response.text
     return response.json()
+
+
+def test_esl_tracks_latest_item_state_and_requires_display_ack(client, admin_headers, monkeypatch):
+    client.post("/api/admin/categories", headers=admin_headers, json={"name": "Lighting"})
+    item = create_item(client, admin_headers)
+    created = client.post("/api/esl/devices", headers=admin_headers, json={"name": "Shelf A"})
+    assert created.status_code == 201
+    device = created.json()
+    device_headers = {"Authorization": f"Bearer {device['token']}"}
+    assert client.post("/api/esl/device/poll", headers=device_headers, json={}).status_code == 403
+    monkeypatch.setenv("ESL_ALLOW_INSECURE_HTTP", "1")
+    monkeypatch.setenv("APP_ENV", "production")
+    assert client.post("/api/esl/device/poll", headers=device_headers, json={}).status_code == 403
+    monkeypatch.setenv("APP_ENV", "development")
+    assert client.put(
+        f"/api/esl/devices/{device['id']}/assignment", headers=admin_headers, json={"item_id": item["id"]}
+    ).status_code == 200
+    first = client.post("/api/esl/device/poll", headers=device_headers, json={}).json()
+    assert first["content"] == {
+        "name": item["name"], "condition": "open_box", "price_cents": 2495, "availability": "available"
+    }
+    assert client.get("/api/esl/devices", headers=admin_headers).json()[0]["status"] == "pending"
+    assert client.post(
+        "/api/esl/device/poll", headers=device_headers, json={"displayed_version": first["version"] + 1}
+    ).status_code == 409
+    ack = client.post(
+        "/api/esl/device/poll", headers=device_headers, json={"displayed_version": first["version"]}
+    )
+    assert ack.status_code == 200
+    assert client.get("/api/esl/devices", headers=admin_headers).json()[0]["status"] == "updated"
+
+    assert client.patch(f"/api/admin/items/{item['id']}", headers=admin_headers, json={"asking_price": 17.50}).status_code == 200
+    assert client.patch(f"/api/admin/items/{item['id']}", headers=admin_headers, json={"asking_price": 12.00}).status_code == 200
+    pending = client.get("/api/esl/devices", headers=admin_headers).json()[0]
+    assert pending["status"] == "pending"
+    latest = client.post("/api/esl/device/poll", headers=device_headers, json={}).json()
+    assert latest["version"] == first["version"] + 2
+    assert latest["content"]["price_cents"] == 1200
+    assert client.post(
+        "/api/esl/device/poll", headers=device_headers, json={"displayed_version": first["version"]}
+    ).json()["version"] == latest["version"]
+    assert client.get("/api/esl/devices", headers=admin_headers).json()[0]["status"] == "pending"
+    assert client.post(
+        "/api/esl/device/poll", headers=device_headers, json={"displayed_version": latest["version"]}
+    ).status_code == 200
+    assert client.get("/api/esl/devices", headers=admin_headers).json()[0]["status"] == "updated"
+    assert client.delete(f"/api/admin/items/{item['id']}", headers=admin_headers).status_code == 204
+    cleared = client.post("/api/esl/device/poll", headers=device_headers, json={}).json()
+    assert cleared["version"] == latest["version"] + 1
+    assert cleared["content"] is None
+
+
+def test_esl_trigger_rolls_back_and_revoked_token_cannot_poll(client, admin_headers, monkeypatch):
+    monkeypatch.setenv("ESL_ALLOW_INSECURE_HTTP", "1")
+    client.post("/api/admin/categories", headers=admin_headers, json={"name": "Lighting"})
+    item = create_item(client, admin_headers)
+    device = client.post("/api/esl/devices", headers=admin_headers, json={"name": "Screen"}).json()
+    headers = {"Authorization": f"Bearer {device['token']}"}
+    client.put(f"/api/esl/devices/{device['id']}/assignment", headers=admin_headers, json={"item_id": item["id"]})
+    initial = client.post("/api/esl/device/poll", headers=headers, json={}).json()
+    with pytest.raises(RuntimeError):
+        with database.connect_db() as connection:
+            connection.execute("UPDATE items SET asking_price_cents = 1 WHERE id = ?", (item["id"],))
+            raise RuntimeError("roll back")
+    unchanged = client.post("/api/esl/device/poll", headers=headers, json={}).json()
+    assert unchanged == initial
+    with database.connect_db() as connection:
+        connection.execute("UPDATE items SET asking_price_cents = 199 WHERE id = ?", (item["id"],))
+    changed = client.post("/api/esl/device/poll", headers=headers, json={}).json()
+    assert changed["version"] == initial["version"] + 1
+    assert changed["content"]["price_cents"] == 199
+    assert client.delete(f"/api/esl/devices/{device['id']}", headers=admin_headers).status_code == 204
+    assert client.post("/api/esl/device/poll", headers=headers, json={}).status_code == 401
+
+
+def test_esl_long_poll_returns_after_price_change(client, admin_headers, monkeypatch):
+    from app import esl
+
+    monkeypatch.setenv("ESL_ALLOW_INSECURE_HTTP", "1")
+    client.post("/api/admin/categories", headers=admin_headers, json={"name": "Lighting"})
+    item = create_item(client, admin_headers)
+    device = client.post("/api/esl/devices", headers=admin_headers, json={"name": "Screen"}).json()
+    headers = {"Authorization": f"Bearer {device['token']}"}
+    client.put(f"/api/esl/devices/{device['id']}/assignment", headers=admin_headers, json={"item_id": item["id"]})
+    first = client.post("/api/esl/device/poll", headers=headers, json={}).json()
+    waiting = threading.Event()
+    original = esl.device_version
+
+    def signal_wait(token_hash):
+        result = original(token_hash)
+        waiting.set()
+        return result
+
+    monkeypatch.setattr(esl, "device_version", signal_wait)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            client.post, "/api/esl/device/poll", headers=headers,
+            json={"displayed_version": first["version"], "wait_version": first["version"]},
+        )
+        assert waiting.wait(5)
+        assert client.patch(
+            f"/api/admin/items/{item['id']}", headers=admin_headers, json={"asking_price": 8.75}
+        ).status_code == 200
+        response = future.result(timeout=5)
+    assert response.status_code == 200
+    assert response.json()["version"] == first["version"] + 1
+    assert response.json()["content"]["price_cents"] == 875
+
+
+def test_esl_workspace_isolation_and_backup_secrets(client, admin_headers, monkeypatch, tmp_path):
+    monkeypatch.setenv("INVENTORY_USERS", json.dumps({
+        "owner": hash_password("owner-password"), "seller": hash_password("seller-password")
+    }))
+    owner_headers = {"Authorization": "Basic " + base64.b64encode(b"owner:owner-password").decode()}
+    seller_headers = {"Authorization": "Basic " + base64.b64encode(b"seller:seller-password").decode()}
+    client.post("/api/admin/categories", headers=seller_headers, json={"name": "Lighting"})
+    item = create_item(client, seller_headers)
+    device = client.post("/api/esl/devices", headers=owner_headers, json={"name": "Owner"}).json()
+    with database.connect_db() as connection:
+        connection.execute(
+            "INSERT INTO user_accounts(username, password_hash, created_at) VALUES (?, ?, ?)",
+            ("backup-only-test", "sensitive-account-hash-marker", 1),
+        )
+    assert client.get("/api/esl/devices", headers=seller_headers).json() == []
+    assert client.put(
+        f"/api/esl/devices/{device['id']}/assignment", headers=owner_headers, json={"item_id": item["id"]}
+    ).status_code == 404
+    assert client.delete(f"/api/esl/devices/{device['id']}", headers=seller_headers).status_code == 404
+    backup = client.get("/api/admin/backups/download", headers=owner_headers)
+    with zipfile.ZipFile(io.BytesIO(backup.content)) as archive:
+        db_path = tmp_path / "scoped.sqlite3"
+        snapshot = archive.read("inventory.sqlite3")
+        db_path.write_bytes(snapshot)
+    with sqlite3.connect(db_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM esl_devices").fetchone()[0] == 0
+    assert device["token"] not in backup.text
+    assert hashlib.sha256(device["token"].encode("ascii")).hexdigest().encode("ascii") not in snapshot
+    assert b"sensitive-account-hash-marker" not in snapshot
+
+
+def test_invitation_creates_isolated_account_once(client, admin_headers, monkeypatch):
+    monkeypatch.setattr("app.accounts.DEFAULT_OWNER", "owner")
+    response = client.post("/api/admin/account-invitations", headers=admin_headers)
+    assert response.status_code == 201
+    invitation = response.json()["invitation"]
+    form = client.get("/signup")
+    csrf = re.search(r'name="csrf_token" value="([^"]+)"', form.text).group(1)
+    payload = {
+        "username": "new-seller", "password": "a sufficiently long password",
+        "invitation": invitation, "csrf_token": csrf,
+    }
+    assert client.post("/signup", data={**payload, "csrf_token": "wrong"}).status_code == 403
+    form = client.get("/signup")
+    payload["csrf_token"] = re.search(r'name="csrf_token" value="([^"]+)"', form.text).group(1)
+    assert client.post("/signup", data=payload, follow_redirects=False).status_code == 303
+    form = client.get("/signup")
+    payload["csrf_token"] = re.search(r'name="csrf_token" value="([^"]+)"', form.text).group(1)
+    assert client.post("/signup", data={**payload, "username": "another-seller"}).status_code == 400
+    seller_headers = {
+        "Authorization": "Basic " + base64.b64encode(b"new-seller:a sufficiently long password").decode()
+    }
+    assert client.get("/api/admin/workspaces", headers=seller_headers).json() == [{"username": "new-seller"}]
+    assert client.post("/api/admin/account-invitations", headers=seller_headers).status_code == 403
+    assert client.get("/api/admin/items", headers={**seller_headers, "X-Inventory-Owner": "owner"}).status_code == 404
+    assert client.get("/api/public/categories?owner=new-seller").status_code == 200
+    assert client.post("/api/admin/items", headers=seller_headers, json={
+        "name": "New item", "category": "Lighting", "condition": "open_box", "quantity": 1,
+        "availability": "available", "asking_price": 5,
+    }).status_code == 201
+
+
+def test_expired_invitation_is_rejected(client, admin_headers, monkeypatch):
+    monkeypatch.setattr("app.accounts.DEFAULT_OWNER", "owner")
+    invitation = client.post("/api/admin/account-invitations", headers=admin_headers).json()["invitation"]
+    with database.connect_db() as connection:
+        connection.execute("UPDATE account_invitations SET expires_at = 0")
+    csrf = re.search(r'name="csrf_token" value="([^"]+)"', client.get("/signup").text).group(1)
+    response = client.post("/signup", data={
+        "username": "new-seller", "password": "a sufficiently long password",
+        "invitation": invitation, "csrf_token": csrf,
+    })
+    assert response.status_code == 400
+    assert "invalid or expired" in response.text
 
 
 def test_admin_can_download_database_and_all_photo_directories(client, admin_headers, tmp_path):

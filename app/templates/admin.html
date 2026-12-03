@@ -133,6 +133,8 @@
     .event-card h3 { margin: 0; font-size: 12px; }
     .event-card p { color: var(--muted); font-size: 10px; line-height: 1.6; margin: 5px 0 0; }
     .event-status { margin-top: 5px; }
+    #esl-token, #account-invite-code, #view-esl .category-card > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+    #view-esl select { max-width: 100%; }
     .event-form { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
     .category-name { color: #39434c; font-size: 12px; font-weight: 620; }
     .helper { padding: 12px; border-radius: 8px; color: #67746a; background: #f1f5f1; font-size: 10px; line-height: 1.6; }
@@ -212,8 +214,9 @@
       .form-grid { grid-template-columns: minmax(0, 1fr); gap: 0; }
       .field-wide { grid-column: auto; }
     }
-    @media (max-width: 390px) {
+    @media (max-width: 480px) {
       .brand small { display: none; }
+      .brand > span:last-child { display: none; }
       .top-actions .button { font-size: 10px; }
       .top-actions { gap: 5px; }
       .top-actions label { display: none; }
@@ -240,9 +243,11 @@
           <button class="nav-button" data-view="intake"><span class="nav-icon">＋</span>Assisted intake</button>
           <button class="nav-button" data-view="inventory"><span class="nav-icon">▤</span>Inventory <span class="badge" id="nav-inventory-count">0</span></button>
           <button class="nav-button" data-view="labels"><span class="nav-icon">▦</span>Print labels</button>
+          <button class="nav-button" data-view="esl"><span class="nav-icon">▣</span>Electronic labels</button>
           <button class="nav-button" data-view="scan"><span class="nav-icon">⌕</span>Scan sale</button>
           <button class="nav-button" data-view="events"><span class="nav-icon">▦</span>Sale events</button>
           <button class="nav-button" data-view="categories"><span class="nav-icon">◇</span>Categories</button>
+          <button class="nav-button" data-view="accounts"><span class="nav-icon">＋</span>Account invitations</button>
           <button class="nav-button" data-view="backups"><span class="nav-icon">⇩</span>Backups</button>
         </nav>
         <div class="nav-label">Quick note</div>
@@ -457,6 +462,20 @@
           </div>
         </section>
 
+        <section class="section" id="view-esl">
+          <div class="page-heading"><div><p class="eyebrow">Devices</p><h1>Electronic labels</h1><p class="subheading">Assign a display to an item. Manual price changes are sent when the device next connects.</p></div></div>
+          <section class="panel">
+            <div class="panel-head"><div><h2 class="panel-title">Add a display</h2><p class="panel-description">The device credential is shown once. Keep it private.</p></div></div>
+            <div class="panel-body">
+              <form id="esl-create-form"><label class="field">Display name<input class="control" id="esl-name" maxlength="80" required></label><button class="button button-primary" type="submit">Create display credential</button></form>
+              <p id="esl-token" class="helper" role="status"></p>
+            </div>
+          </section>
+          <section class="panel">
+            <div class="panel-head"><div><h2 class="panel-title">Displays</h2><p class="panel-description">Offline displays may show an old price. Check the physical display before a sale.</p></div><button class="button" type="button" id="esl-refresh">Refresh status</button></div>
+            <div class="panel-body" id="esl-list"></div>
+          </section>
+        </section>
         <section class="section" id="view-categories">
           <div class="page-heading"><div><p class="eyebrow">Organize inventory</p><h1>Categories</h1><p class="subheading">Use a consistent category list for inventory and public filters.</p></div></div>
           <div class="content-grid">
@@ -468,6 +487,14 @@
           </div>
         </section>
 
+        <section class="section" id="view-accounts">
+          <div class="page-heading"><div><p class="eyebrow">Accounts</p><h1>Invite a seller</h1><p class="subheading">Only the server owner can create invitations. Each invitation creates a separate workspace.</p></div></div>
+          <section class="panel"><div class="panel-body">
+            <button class="button button-primary" type="button" id="account-invite">Create invitation</button>
+            <p class="helper">Share the code privately with one seller. It expires after 24 hours and can be used once. Ask them to open the server's signup page.</p>
+            <p id="account-invite-code" role="status"></p>
+          </div></section>
+        </section>
         <section class="section" id="view-backups">
           <div class="page-heading"><div><p class="eyebrow">Protect your data</p><h1>Backups</h1><p class="subheading">Download your inventory and photos, or save a copy to a USB drive attached to this server.</p></div></div>
           <div class="content-grid">
@@ -502,7 +529,7 @@
   <div id="print-output" hidden></div>
   <script>
     const $ = (id) => document.getElementById(id);
-    const ui = { items: [], categories: [], events: [], intakes: [], providers: [], backupStatus: null, systemUpdateStatus: null, workspaces: [], workspace: "", activeIntake: null, selectedFieldSources: {}, selectedItem: null, noticeTimer: null };
+    const ui = { items: [], devices: [], categories: [], events: [], intakes: [], providers: [], backupStatus: null, systemUpdateStatus: null, workspaces: [], workspace: "", activeIntake: null, selectedFieldSources: {}, selectedItem: null, noticeTimer: null };
     const labelSelection = new Set();
     let labelRevision = 0;
     const saleCamera = { stream: null, detector: null, running: false, item: null, generation: 0 };
@@ -1448,11 +1475,12 @@
     }
 
     async function refreshData() {
-      const [items, categories, events, intakes, providers, backupStatus, systemUpdateStatus] = await Promise.all([
+      const [items, categories, events, intakes, providers, backupStatus, systemUpdateStatus, devices] = await Promise.all([
         api("/api/admin/items"), api("/api/admin/categories"), api("/api/admin/events"), api("/api/admin/intakes"),
-        api("/api/admin/intake-providers"), api("/api/admin/backups/status"), api("/api/admin/system/update"),
+        api("/api/admin/intake-providers"), api("/api/admin/backups/status"), api("/api/admin/system/update"), api("/api/esl/devices"),
       ]);
       ui.items = items;
+      ui.devices = devices;
       ui.categories = categories;
       ui.events = events;
       ui.intakes = intakes;
@@ -1461,12 +1489,74 @@
       ui.systemUpdateStatus = systemUpdateStatus;
       renderCategoryOptions();
       renderItems();
+      renderDevices();
       renderEvents();
       renderIntakeList();
       $("backup-server-status").textContent = backupStatus.detail;
       $("save-server-backup").disabled = !backupStatus.available;
       renderSystemUpdateStatus();
     }
+
+    function renderDevices() {
+      const list = $("esl-list");
+      list.replaceChildren();
+      if (!ui.devices.length) { list.textContent = "No electronic labels registered."; return; }
+      ui.devices.forEach((device) => {
+        const row = document.createElement("div");
+        row.className = "category-card";
+        const details = document.createElement("div");
+        const title = document.createElement("strong");
+        title.textContent = device.name;
+        const status = document.createElement("p");
+        status.textContent = `Status: ${device.status}${device.error ? ` — ${device.error}` : ""}. Displayed version ${device.displayed_version}; desired version ${device.desired_version}.`;
+        const select = document.createElement("select");
+        select.className = "control";
+        select.setAttribute("aria-label", `Item for ${device.name}`);
+        select.appendChild(new Option("Unassigned", ""));
+        ui.items.forEach((item) => select.appendChild(new Option(`${item.name} — $${item.asking_price.toFixed(2)}`, item.id)));
+        select.value = device.item_id || "";
+        select.addEventListener("change", async () => {
+          try {
+            await api(`/api/esl/devices/${encodeURIComponent(device.id)}/assignment`, {
+              method: "PUT", body: JSON.stringify({ item_id: select.value || null }),
+            });
+            await refreshData();
+            notify("Display assignment saved.");
+          } catch (error) { notify(error.message, true); select.value = device.item_id || ""; }
+        });
+        details.append(title, status, select);
+        const actions = document.createElement("div");
+        appendAction(actions, "Revoke", async () => {
+          if (!confirm("Revoke this display? It may keep showing its last price; clear it physically.")) return;
+          try {
+            await api(`/api/esl/devices/${encodeURIComponent(device.id)}`, { method: "DELETE" });
+            await refreshData();
+            notify("Display credential revoked. Clear its screen physically.");
+          } catch (error) { notify(error.message, true); }
+        }, "button-danger");
+        row.append(details, actions);
+        list.appendChild(row);
+      });
+    }
+
+    $("esl-create-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      try {
+        const device = await api("/api/esl/devices", { method: "POST", body: JSON.stringify({ name: $("esl-name").value }) });
+        $("esl-token").textContent = `Device credential (copy now): ${device.token}`;
+        $("esl-name").value = "";
+        await refreshData();
+      } catch (error) { notify(error.message, true); }
+    });
+    $("esl-refresh").addEventListener("click", async () => {
+      try { await refreshData(); } catch (error) { notify(error.message, true); }
+    });
+    $("account-invite").addEventListener("click", async () => {
+      try {
+        const invite = await api("/api/admin/account-invitations", { method: "POST" });
+        $("account-invite-code").textContent = `Invitation (copy now): ${invite.invitation}`;
+      } catch (error) { notify(error.message, true); }
+    });
 
     function renderSystemUpdateStatus() {
       const update = ui.systemUpdateStatus;
@@ -1510,6 +1600,7 @@
         labelSelection.clear();
         invalidateLabels();
         ui.selectedItem = null;
+        $("esl-token").textContent = "";
         $("photo-form").reset();
         $("photo-form").removeAttribute("data-item-id");
         $("item-drop-status").textContent = "";

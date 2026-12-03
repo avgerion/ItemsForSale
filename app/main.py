@@ -43,7 +43,9 @@ from starlette.background import BackgroundTask
 import zxingcpp
 
 from .backups import configured_backup_directory, create_inventory_backup, save_server_backup
+from .accounts import router as accounts_router
 from .database import DEFAULT_OWNER, INTAKE_UPLOAD_DIR, UPLOAD_DIR, connect_db, create_item_label, initialize_database, purge_expired_intakes
+from .esl import router as esl_router
 from .providers import ProviderError, provider_statuses, run_provider
 from .security import (
     SESSION_COOKIE,
@@ -619,6 +621,8 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+app.include_router(esl_router)
+app.include_router(accounts_router)
 
 
 @app.exception_handler(AdminLoginRequired)
