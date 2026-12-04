@@ -37,7 +37,7 @@ from bokeh.models import (
 from bokeh.resources import CDN
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageOps
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from starlette.background import BackgroundTask
 import zxingcpp
@@ -46,6 +46,8 @@ from .backups import configured_backup_directory, create_inventory_backup, save_
 from .accounts import router as accounts_router
 from .database import DEFAULT_OWNER, INTAKE_UPLOAD_DIR, UPLOAD_DIR, connect_db, create_item_label, initialize_database, purge_expired_intakes
 from .esl import router as esl_router
+from .images import read_valid_image
+from .monitoring import router as monitoring_router
 from .providers import ProviderError, provider_statuses, run_provider
 from .security import (
     SESSION_COOKIE,
@@ -57,6 +59,7 @@ from .security import (
     hash_password,
     is_same_origin_request,
     require_admin,
+    record_failed_signin,
     revoke_session,
     verify_password,
 )
@@ -84,8 +87,6 @@ AVAILABILITY_LABELS = {
     "sold": "Sold",
     "hidden": "Hidden",
 }
-ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp"}
-MAX_IMAGE_BYTES = 10 * 1024 * 1024
 
 
 def validate_external_url(url: str) -> None:
@@ -623,6 +624,7 @@ app = FastAPI(
 )
 app.include_router(esl_router)
 app.include_router(accounts_router)
+app.include_router(monitoring_router)
 
 
 @app.exception_handler(AdminLoginRequired)
@@ -674,6 +676,7 @@ def login(
     if not encoded_password or not verify_password(password, encoded_password):
         dummy_hash = hash_password("invalid-user-placeholder", salt=b"items-for-sale")
         verify_password(password, dummy_hash)
+        record_failed_signin()
         return login_form_response(error="Username or password is incorrect.", response_status=401)
 
     token = create_session_token(username)
@@ -863,6 +866,7 @@ def catalog_page(owner_username: str) -> str:
             "brand": [item["brand"] for item in listings],
             "model": [item["model"] for item in listings],
             "category": [item["category"] for item in listings],
+            "description": [item["description"] for item in listings],
             "condition": [item["condition_label"] for item in listings],
             "price": [f"${item['asking_price']:.2f}" for item in listings],
             "quantity": [str(item["available_quantity"]) for item in listings],
@@ -890,7 +894,7 @@ def catalog_page(owner_username: str) -> str:
             "availability": availability_filter,
         },
         code="""
-            const query = search.value.trim().toLowerCase();
+            const query = search.value_input.trim().toLowerCase();
             const selectedCategory = category.value;
             const selectedAvailability = availability.value;
             const rows = source.data;
@@ -898,13 +902,16 @@ def catalog_page(owner_username: str) -> str:
             filter.booleans = rows.name.map((name, index) => {
                 const categoryMatches = selectedCategory === "All categories" || rows.category[index] === selectedCategory;
                 const availabilityMatches = selectedAvailability === "All statuses" || rows.status[index] === selectedAvailability;
-                const text = [name, rows.brand[index], rows.model[index], rows.category[index], rows.condition[index]].join(" ").toLowerCase();
-                return categoryMatches && availabilityMatches && (!query || text.includes(query));
+                const text = [name, rows.brand[index], rows.model[index], rows.category[index], rows.condition[index], rows.description[index]].join(" ").toLowerCase();
+                const matches = categoryMatches && availabilityMatches && (!query || text.includes(query));
+                const card = document.getElementById(`catalog-item-${index}`);
+                if (card) card.hidden = !matches;
+                return matches;
             });
             filter.change.emit();
         """,
     )
-    search.js_on_change("value", callback)
+    search.js_on_change("value_input", callback)
     category_filter.js_on_change("value", callback)
     availability_filter.js_on_change("value", callback)
     table = DataTable(
@@ -937,7 +944,28 @@ def catalog_page(owner_username: str) -> str:
         window.location.assign("/manage");
     """))
     script, divs = components([search, category_filter, availability_filter, table, print_selected])
-    div = "".join(divs)
+    filters = "".join(divs[:3])
+    table_and_print = "".join(divs[3:])
+
+    item_cards = []
+    for index, item in enumerate(listings):
+        pictures = "".join(
+            f'<img src="{html.escape(url, quote=True)}" alt="{html.escape(item["name"], quote=True)}" loading="lazy">'
+            for url in item["photo_urls"]
+        ) or "<p>No public photos available.</p>"
+        details = " ".join(filter(None, (item["brand"], item["model"])))
+        item_cards.append(
+            f'<article class="item-card" id="catalog-item-{index}">'
+            f'<h3>{html.escape(item["name"])}</h3>'
+            f'<p>{html.escape(details)}</p>'
+            f'<p><strong>${item["asking_price"]:.2f}</strong> · {html.escape(item["condition_label"])}'
+            f' · {html.escape(item["availability_label"])} · {item["available_quantity"]} available</p>'
+            f'<p>{html.escape(item["description"])}</p>'
+            f'<div class="item-photos" tabindex="0" aria-label="Photos for {html.escape(item["name"], quote=True)}">{pictures}</div>'
+            f'{"<p>Swipe or scroll for more photos.</p>" if len(item["photo_urls"]) > 1 else ""}'
+            f'<p>{contacts[index]}</p></article>'
+        )
+    item_section = "".join(item_cards) or "<p>No items are currently available.</p>"
 
     event_cards = []
     for event in events:
@@ -976,6 +1004,12 @@ def catalog_page(owner_username: str) -> str:
     main {{ max-width: 1100px; margin: auto; padding: 1rem; }}
     .events {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: .8rem; }}
     .event {{ padding: 1rem; border-radius: .6rem; background: white; box-shadow: 0 1px 4px #0001; }}
+    .item-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 1rem; }}
+    .item-card {{ min-width: 0; padding: 1rem; background: white; border-radius: .6rem; overflow-wrap: anywhere; }}
+    .item-card[hidden] {{ display: none; }}
+    .item-photos {{ display: flex; gap: .5rem; overflow-x: auto; scroll-snap-type: x mandatory; }}
+    .item-photos img {{ width: 100%; max-height: 360px; object-fit: contain; flex: 0 0 100%; scroll-snap-align: start; }}
+    .table-scroll {{ max-width: 100%; overflow-x: auto; }}
     @media (max-width: 650px) {{ main {{ padding: .75rem; }} }}
   </style>
 </head>
@@ -983,7 +1017,8 @@ def catalog_page(owner_username: str) -> str:
   <header><h1>Items for Sale</h1><p>Browse available items and find an upcoming garage sale.</p></header>
   <main>
     <section><h2>Garage-sale dates</h2><div class="events">{event_section}</div></section>
-    <section><h2>Browse inventory</h2>{div}</section>
+    <section><h2>Browse inventory</h2>{filters}<h3>Item details and photos</h3><div class="item-grid">{item_section}</div>
+    <h3>Table view and owner tools</h3><div class="table-scroll">{table_and_print}</div></section>
   </main>
   {script}
 </body>
@@ -1334,6 +1369,8 @@ async def upload_intake_photo(
     purge_expired_intakes()
     owner = workspace_owner(username, request)
     payload = await read_valid_image(file)
+    if file.content_type is None:
+        raise HTTPException(status_code=415, detail="Upload a JPEG, PNG, or WebP image")
     INTAKE_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     photo_id = str(uuid.uuid4())
     extension = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}[file.content_type]
@@ -1820,6 +1857,25 @@ async def decode_label(
         return item_record(lookup_label(connection, codes.pop(), owner), include_private=True)
 
 
+@app.post("/api/admin/identifiers/decode")
+async def decode_identifiers(
+    request: Request, username: Annotated[str, Depends(require_admin)], file: Annotated[UploadFile, File()]
+) -> dict:
+    workspace_owner(username, request)
+    payload = await read_valid_image(file)
+    with Image.open(io.BytesIO(payload)) as image:
+        codes = sorted({code.text.strip() for code in zxingcpp.read_barcodes(ImageOps.exif_transpose(image)) if code.text.strip()})
+    if codes:
+        return {"identifiers": codes, "notice": "Check the decoded identifiers before selecting a match."}
+    try:
+        candidates = run_provider("barcode_local", barcode="", manufacturer_part_number="", photos=[("product", payload, file.content_type or "")])
+    except ProviderError as exc:
+        raise HTTPException(status_code=422, detail=f"No barcode found. Local OCR unavailable: {exc}") from exc
+    fields = candidates[0]["fields"]
+    identifiers = [value for value in (fields.get("barcode"), fields.get("manufacturer_part_number")) if value]
+    return {"identifiers": identifiers, "notice": "OCR is a suggestion; verify the identifier or enter it manually."}
+
+
 @app.post("/api/admin/items/{item_id}/scan-sale")
 def record_scanned_sale(
     item_id: str, sale: ScannedSale, request: Request, username: Annotated[str, Depends(require_admin)]
@@ -2144,24 +2200,6 @@ def update_photo_visibility(
     return {"id": photo_id, "is_public": is_public}
 
 
-async def read_valid_image(file: UploadFile) -> bytes:
-    payload = await file.read(MAX_IMAGE_BYTES + 1)
-    if not payload:
-        raise HTTPException(status_code=422, detail="The uploaded image is empty")
-    if len(payload) > MAX_IMAGE_BYTES:
-        raise HTTPException(status_code=413, detail="Image exceeds the 10 MB limit")
-    if file.content_type not in ALLOWED_IMAGE_TYPES:
-        raise HTTPException(status_code=415, detail="Upload a JPEG, PNG, or WebP image")
-    try:
-        with Image.open(io.BytesIO(payload)) as image:
-            if image.width * image.height > 40_000_000:
-                raise HTTPException(status_code=413, detail="Image dimensions exceed the supported limit")
-            image.verify()
-    except (UnidentifiedImageError, OSError) as exc:
-        raise HTTPException(status_code=415, detail="The upload is not a valid image") from exc
-    return payload
-
-
 @app.post("/api/admin/items/{item_id}/photos", status_code=status.HTTP_201_CREATED)
 async def upload_item_photo(
     item_id: str,
@@ -2175,6 +2213,8 @@ async def upload_item_photo(
     if is_public and kind != "product":
         raise HTTPException(status_code=422, detail="Only product photos can be public")
     payload = await read_valid_image(file)
+    if file.content_type is None:
+        raise HTTPException(status_code=415, detail="Upload a JPEG, PNG, or WebP image")
 
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     photo_id = str(uuid.uuid4())

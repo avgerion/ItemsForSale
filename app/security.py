@@ -140,6 +140,16 @@ def revoke_session(token: str | None) -> None:
         connection.execute("DELETE FROM admin_sessions WHERE session_id_hash = ?", (session_id_hash,))
 
 
+def record_failed_signin() -> None:
+    now = int(time.time())
+    with connect_db() as connection:
+        connection.execute("DELETE FROM security_events WHERE occurred_at < ?", (now - 7 * 86400,))
+        connection.execute(
+            "INSERT INTO security_events(occurred_at, event_type) VALUES (?, 'failed_signin') "
+            "ON CONFLICT(occurred_at, event_type) DO UPDATE SET count = count + 1", (now - now % 60,)
+        )
+
+
 def is_same_origin_request(request: Request) -> bool:
     origin = request.headers.get("origin")
     if not origin:
@@ -182,6 +192,7 @@ async def require_admin(
     if not valid:
         # Verify against a fixed dummy hash to keep unknown usernames on a comparable code path.
         verify_password(credentials.password, hash_password("invalid-user-placeholder", salt=b"items-for-sale"))
+        record_failed_signin()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid username or password",

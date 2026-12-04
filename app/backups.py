@@ -100,6 +100,7 @@ def _scope_snapshot(connection: sqlite3.Connection, owner_username: str) -> None
     connection.execute("PRAGMA secure_delete = ON")
     with connection:
         connection.execute("DELETE FROM admin_sessions")
+        connection.execute("DELETE FROM security_events")
         connection.execute("DELETE FROM esl_devices")
         connection.execute("DELETE FROM account_invitations")
         connection.execute("DELETE FROM user_accounts")

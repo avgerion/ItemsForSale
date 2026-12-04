@@ -73,6 +73,68 @@ def create_item(client: TestClient, headers: dict, **overrides) -> dict:
     return response.json()
 
 
+def test_private_system_health_owner_and_machine_access(client, admin_headers, monkeypatch):
+    from app import monitoring
+
+    password = "secondary-user-test-password"
+    monkeypatch.setenv("INVENTORY_USERS", json.dumps({
+        "owner": hash_password("correct horse battery staple 2026"),
+        "other": hash_password(password),
+    }))
+    other_headers = {"Authorization": "Basic " + base64.b64encode(f"other:{password}".encode()).decode()}
+    monkeypatch.setattr(monitoring, "public_health", lambda: {
+        "public_catalog": {"status": "ok", "http_status": 200},
+        "public_esl_api": {"status": "ok", "http_status": 401},
+    })
+    assert client.get("/health").json() == {"status": "ok"}
+    assert client.get("/system-health").status_code == 401
+    assert client.get("/system-health", headers=other_headers).status_code == 403
+    assert client.get("/system-health", headers=admin_headers).status_code == 200
+    assert client.get("/api/admin/system/health", headers=other_headers).status_code == 403
+    failed_headers = {"Authorization": "Basic " + base64.b64encode(b"other:incorrect").decode()}
+    assert client.get("/api/admin/items", headers=failed_headers).status_code == 401
+    login_page = client.get("/login")
+    csrf = re.search(r'name="csrf_token" value="([^"]+)"', login_page.text).group(1)
+    assert client.post("/login", data={"username": "other", "password": "wrong", "csrf_token": csrf}).status_code == 401
+    response = client.get("/api/admin/system/health", headers=admin_headers)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json()["checks"]["security"]["failed_signins_24h"] == 2
+    assert response.json()["checks"]["database"]["status"] == "ok"
+
+    token = "independent-monitoring-test-token"
+    monkeypatch.setenv("MONITORING_TOKEN_SHA256", hashlib.sha256(token.encode()).hexdigest())
+    assert client.get("/api/monitoring/health", headers={"Authorization": f"Bearer {token}"}).status_code == 403
+    monkeypatch.setenv("MONITORING_ALLOW_INSECURE_HTTP", "1")
+    assert client.get("/api/monitoring/health", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    assert client.get("/api/monitoring/health", headers={"Authorization": f"Bearer {token}"}).status_code == 200
+    monkeypatch.setenv("APP_ENV", "production")
+    assert client.get("/api/monitoring/health", headers={"Authorization": f"Bearer {token}"}).status_code == 403
+
+
+def test_public_health_probes_expected_endpoints_without_credentials(monkeypatch):
+    import httpx
+    from app import monitoring
+
+    requests = []
+    def handler(request):
+        requests.append(request)
+        if request.url.path == "/":
+            return httpx.Response(200, headers={"content-type": "text/html"}, text="catalog")
+        return httpx.Response(401, headers={"content-type": "application/json"}, json={"detail": "Authentication required"})
+
+    real_client = httpx.Client
+    monkeypatch.setattr(monitoring.httpx, "Client", lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs))
+    monkeypatch.setenv("PUBLIC_CATALOG_URL", "https://example.test")
+    checks = monitoring.public_health()
+    assert checks["public_catalog"]["status"] == "ok"
+    assert checks["public_esl_api"]["status"] == "ok"
+    assert [request.url.path for request in requests] == ["/", "/api/esl/device/poll"]
+    assert all("authorization" not in request.headers for request in requests)
+    monkeypatch.setenv("PUBLIC_CATALOG_URL", "http://example.test")
+    assert monitoring.public_health()["public_catalog"]["status"] == "unavailable"
+
+
 def test_esl_tracks_latest_item_state_and_requires_display_ack(client, admin_headers, monkeypatch):
     client.post("/api/admin/categories", headers=admin_headers, json={"name": "Lighting"})
     item = create_item(client, admin_headers)
@@ -121,6 +183,51 @@ def test_esl_tracks_latest_item_state_and_requires_display_ack(client, admin_hea
     cleared = client.post("/api/esl/device/poll", headers=device_headers, json={}).json()
     assert cleared["version"] == latest["version"] + 1
     assert cleared["content"] is None
+
+
+def test_esl_image_modes_versioning_and_generated_qr(client, admin_headers, monkeypatch):
+    import zxingcpp
+
+    monkeypatch.setenv("ESL_ALLOW_INSECURE_HTTP", "1")
+    item = create_item(client, admin_headers)
+    device = client.post("/api/esl/devices", headers=admin_headers, json={"name": "Image display"}).json()
+    headers = {"Authorization": f"Bearer {device['token']}"}
+    path = f"/api/esl/devices/{device['id']}"
+    assert client.put(f"{path}/assignment", headers=admin_headers, json={"item_id": item["id"]}).status_code == 200
+    assert client.put(f"{path}/mode", headers=admin_headers, json={"mode": "image"}).status_code == 422
+    assert client.put(f"{path}/mode", headers=admin_headers, json={"mode": "label"}).status_code == 200
+    snapshot = client.post("/api/esl/device/poll", headers=headers, json={}).json()
+    assert snapshot["content"] == {"image": True}
+    response = client.get("/api/esl/device/image", headers=headers, params={"version": snapshot["version"]})
+    assert response.status_code == 200
+    assert len(response.content) == 320 * 240 * 2
+    pixels = []
+    for offset in range(0, len(response.content), 2):
+        pixel = int.from_bytes(response.content[offset:offset + 2], "big")
+        pixels.append(((pixel >> 11) * 255 // 31, ((pixel >> 5) & 63) * 255 // 63, (pixel & 31) * 255 // 31))
+    image = Image.new("RGB", (320, 240))
+    image.putdata(pixels)
+    assert item["item_number"] in [code.text for code in zxingcpp.read_barcodes(image)]
+
+    original = io.BytesIO()
+    Image.new("RGB", (10, 10), "red").save(original, format="PNG")
+    assert client.put(
+        f"{path}/image", headers=admin_headers, files={"file": ("red.png", original.getvalue(), "image/png")}
+    ).status_code == 200
+    assert client.get("/api/esl/device/image", headers=headers, params={"version": snapshot["version"]}).status_code == 409
+    latest = client.post("/api/esl/device/poll", headers=headers, json={}).json()
+    response = client.get("/api/esl/device/image", headers=headers, params={"version": latest["version"]})
+    assert response.status_code == 200
+    assert response.content[:2] == b"\xff\xff"
+    center = (120 * 320 + 160) * 2
+    assert response.content[center:center + 2] == b"\xf8\x00"
+    assert client.get("/api/esl/device/image", params={"version": latest["version"]}).status_code == 401
+    assert client.put(f"{path}/mode", json={"mode": "text"}).status_code == 401
+    assert client.put(
+        f"{path}/image", headers=admin_headers, files={"file": ("bad.png", b"bad", "image/png")}
+    ).status_code == 415
+    assert client.put(f"{path}/mode", headers=admin_headers, json={"mode": "text"}).status_code == 200
+    assert client.post("/api/esl/device/poll", headers=headers, json={}).json()["content"]["name"] == item["name"]
 
 
 def test_esl_trigger_rolls_back_and_revoked_token_cannot_poll(client, admin_headers, monkeypatch):
@@ -1995,6 +2102,50 @@ def test_public_catalog_returns_only_published_available_inventory(client, admin
     assert "storage_location" not in listing
     assert "barcode" not in listing
     assert "brand" in listing
+
+
+def test_catalog_cards_show_only_selected_public_photos_and_escape_content(client, admin_headers):
+    item = create_item(client, admin_headers, name="<Lamp>", description="<special>")
+    image = io.BytesIO()
+    Image.new("RGB", (5, 5), "red").save(image, format="PNG")
+    photos = []
+    for kind, public in (("product", "true"), ("product", "true"), ("package", "false")):
+        response = client.post(
+            f"/api/admin/items/{item['id']}/photos", headers=admin_headers,
+            data={"kind": kind, "is_public": public}, files={"file": ("photo.png", image.getvalue(), "image/png")},
+        )
+        assert response.status_code == 201
+        photos.append(response.json()["id"])
+    page = client.get("/").text
+    assert "&lt;Lamp&gt;" in page and "&lt;special&gt;" in page
+    assert all(f"/media/{photo}" in page for photo in photos[:2])
+    assert photos[2] not in page
+    assert "Garage / shelf B" not in page
+
+
+def test_identifier_photo_decodes_qr_and_reports_ocr_failure(client, admin_headers, monkeypatch):
+    item = create_item(client, admin_headers)
+    label = client.post("/api/admin/labels/print", headers=admin_headers, json={"item_ids": [item["id"]]}).json()[0]
+    response = client.post(
+        "/api/admin/identifiers/decode", headers=admin_headers,
+        files={"file": ("label.png", base64.b64decode(label["image"]), "image/png")},
+    )
+    assert response.json()["identifiers"] == [item["item_number"]]
+    blank = io.BytesIO()
+    Image.new("RGB", (50, 50), "white").save(blank, format="PNG")
+
+    def failed_ocr(*args, **kwargs):
+        raise ProviderError("OCR is not configured")
+
+    monkeypatch.setattr("app.main.run_provider", failed_ocr)
+    response = client.post(
+        "/api/admin/identifiers/decode", headers=admin_headers,
+        files={"file": ("blank.png", blank.getvalue(), "image/png")},
+    )
+    assert response.status_code == 422 and "OCR is not configured" in response.json()["detail"]
+    assert client.post(
+        "/api/admin/identifiers/decode", files={"file": ("blank.png", blank.getvalue(), "image/png")}
+    ).status_code == 401
 
 
 def test_inventory_labels_print_decode_and_keep_identity(client, admin_headers):

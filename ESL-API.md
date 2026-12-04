@@ -9,10 +9,10 @@ See [README.md](./README.md#electronic-labels-cyd-prototype) for CYD setup and [
 1. An authorized owner or helper registers a display and receives its device credential once.
 2. The owner or helper assigns the display to an item in the same workspace.
 3. The device makes an outbound HTTPS request to poll for its desired content, draws the returned content, and reports the version it displayed on its next request.
-4. A manual change to the item's name, condition, asking price, or availability advances the assigned displays' desired versions in the same SQLite transaction. Changing other item fields does not trigger a display update.
+4. A manual change to the item's name, condition, asking price, or availability advances the assigned displays' desired versions in the same SQLite transaction. Changing other item fields does not trigger a display update. Generated labels reflect these changes; uploaded images do not change automatically.
 5. The device receives the latest desired version on a subsequent poll. Intermediate changes may be coalesced; the server does not promise to deliver every intermediate price.
 
-Unassigning or deleting an item advances the desired version and returns `content: null` to tell the device to show an unassigned screen. Revoking a device deletes its record and credential immediately; it cannot instruct the revoked device to clear its screen. Clear that screen physically.
+Unassigning or deleting an item advances the desired version. In text and generated-label modes, it returns `content: null` to tell the device to show an unassigned screen. Custom-image mode keeps showing its uploaded image. Revoking a device deletes its record and credential immediately; it cannot instruct the revoked device to clear its screen. Clear that screen physically.
 
 Prices are always changed manually. The ESL API does not calculate discounts or change inventory prices.
 
@@ -36,6 +36,8 @@ All examples use placeholders rather than actual credentials. JSON request bodie
 | `GET /api/esl/devices` | List devices in the selected workspace. | `200` with an array |
 | `POST /api/esl/devices` | Register one display and issue its credential. | `201` |
 | `PUT /api/esl/devices/{device_id}/assignment` | Assign or unassign an item. | `200` |
+| `PUT /api/esl/devices/{device_id}/mode` | Select `text`, `label`, or a previously uploaded `image`. | `200` |
+| `PUT /api/esl/devices/{device_id}/image` | Upload and select a custom image. | `200` |
 | `DELETE /api/esl/devices/{device_id}` | Revoke and remove the device. | `204`, no body |
 
 ### Register a display
@@ -57,6 +59,8 @@ The name is trimmed and must contain 1-80 characters. An example response is:
   "token": "<device-token>"
 }
 ```
+
+Device records returned by the list and update endpoints also include `display_mode`.
 
 Copy the token privately to the device configuration. If it is lost, revoke the device and create another one. The list endpoint never returns device tokens.
 
@@ -112,6 +116,14 @@ Content-Type: application/json
 
 This requires account authentication and workspace authorization. If the price actually changes, the database advances the desired version of each assigned display atomically with the item update. The public catalog's existing page is a snapshot and needs a refresh to show the change.
 
+### Display modes and images
+
+The default `text` mode retains the original device protocol. Set `{"mode":"label"}` on the mode endpoint to generate a 320-by-240 label from the assigned item's name, condition, price, availability, and inventory QR code. This QR contains the app's inventory number, not a manufacturer's barcode. An unassigned display shows the unassigned screen. Text may be clipped to fit; check the physical screen and QR readability.
+
+Upload a custom JPEG, PNG, or WebP as multipart form field `file` to `PUT /api/esl/devices/{device_id}/image`. Images are limited to 10 MB and 40 million pixels, scaled to fit 320 by 240 on a white background, and stored privately in the database. Uploading selects `image` mode and advances the version. An existing image can be reselected with `{"mode":"image"}`; selecting it before uploading returns `422`. The assignment is retained when changing modes.
+
+**Custom images are static:** item changes, sales, unassignment, and deletion do not alter the uploaded picture. It can therefore show an incorrect price or availability. Replace it manually or use generated label/text mode, and check the physical screen at checkout. Reflash existing CYDs with the image-capable firmware before choosing either image mode; older firmware cannot render these responses.
+
 ## Device polling
 
 ### Request
@@ -164,7 +176,9 @@ For an unassigned display, the response is:
 {"version": 4, "content": null}
 ```
 
-Only the four shown item fields are sent, including for unpublished items. Private notes, storage locations, photos, and account details are not part of the response.
+In generated-label or custom-image mode, the response instead contains `{"version": 3, "content": {"image": true}}`. Fetch `GET /api/esl/device/image?version=3` using the same bearer token and HTTPS requirements. The response is exactly 320 × 240 pixels, row-major RGB565 with the most significant byte first (`application/octet-stream`). If the version has changed since polling, it returns `409`; poll again. Do not acknowledge the version unless the entire image was received and drawn. A custom device must implement this image protocol explicitly.
+
+Text mode sends only the four shown item fields, including for unpublished items. Generated labels additionally contain the private inventory number. Uploaded images contain whatever the owner selected. Private notes, storage locations, inventory photos, and account details are not automatically included.
 
 ### Errors and recovery
 
@@ -179,7 +193,7 @@ On a polling failure, do not report an undrawn version. Retry with bounded backo
 
 ## Current boundaries
 
-- The API exposes item-derived display content and unassignment; it does not yet accept arbitrary images or provide a general-purpose display editor.
+- The image mode targets the CYD's 320-by-240 RGB565 screen; it does not provide a general-purpose display editor or automatically adapt to other screen sizes.
 - The server supports one display per device credential. Future BLE hubs will need their own multi-display and commissioning integration; simply supporting Bluetooth 5.4 does not make a hub compatible.
 - Workspace-scoped backups exclude ESL records and credentials. Full-server backups contain device token hashes and must be protected.
 - The CYD firmware has been compiled but not yet verified on physical hardware. Raspberry Pi performance under a realistic number of simultaneous long polls has not been measured.

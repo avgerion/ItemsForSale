@@ -249,6 +249,7 @@
           <button class="nav-button" data-view="categories"><span class="nav-icon">◇</span>Categories</button>
           <button class="nav-button" data-view="accounts"><span class="nav-icon">＋</span>Account invitations</button>
           <button class="nav-button" data-view="backups"><span class="nav-icon">⇩</span>Backups</button>
+          <a class="nav-button" href="/system-health">System health (default owner)</a>
         </nav>
         <div class="nav-label">Quick note</div>
         <div class="aside-note"><strong>Private by default</strong><br>Room, shelf and bin locations, private notes, and package/barcode photos stay out of the public catalog.</div>
@@ -427,13 +428,14 @@
         </section>
 
         <section class="section" id="view-scan">
-          <div class="page-heading"><div><p class="eyebrow">Checkout</p><h1>Scan a sale</h1><p class="subheading">Scan an inventory QR label, then review and confirm the quantity sold.</p></div></div>
+          <div class="page-heading"><div><p class="eyebrow">Inventory lookup and checkout</p><h1>Scan a sale</h1><p class="subheading">Find an item by inventory label, product barcode, model, or part number. Confirm separately before recording a sale.</p></div></div>
           <section class="panel"><div class="panel-body">
             <div class="form-actions"><button class="button" type="button" id="sale-camera-start">Start camera</button><button class="button" type="button" id="sale-camera-capture" hidden>Capture photo</button><button class="button" type="button" id="sale-camera-stop" hidden>Stop camera</button></div>
             <video id="sale-camera-video" playsinline muted hidden style="width:100%;max-height:50vh;background:#000"></video>
             <p id="sale-camera-status" class="selection-hint">Live scanning depends on your browser. You can also capture or upload a photo, or enter the number.</p>
-            <label class="field">Label photo<input class="control" type="file" id="sale-photo" accept="image/jpeg,image/png,image/webp" capture="environment"></label>
-            <form id="sale-lookup-form"><label class="field">Inventory number<input class="control" id="sale-number" maxlength="80" required></label><button class="button" type="submit">Find item</button></form>
+            <label class="field">Label, barcode, or model photo<input class="control" type="file" id="sale-photo" accept="image/jpeg,image/png,image/webp" capture="environment"></label>
+            <form id="sale-lookup-form"><label class="field">Inventory number, barcode, model, or part number<input class="control" id="sale-number" maxlength="120" required></label><button class="button" type="submit">Find item</button></form>
+            <div id="sale-matches" aria-live="polite"></div>
             <div id="sale-result" hidden>
               <h2 id="sale-item-name"></h2><p id="sale-item-details"></p>
               <form id="sale-form">
@@ -1119,6 +1121,48 @@
       });
       content.appendChild(productLinkList);
 
+      const duplicates = document.createElement("section");
+      const duplicateHeading = document.createElement("h3");
+      duplicateHeading.textContent = "Possible existing inventory";
+      const duplicateUrlLabel = document.createElement("label");
+      duplicateUrlLabel.className = "field";
+      duplicateUrlLabel.append(document.createTextNode("Check a product-page URL"));
+      const duplicateUrl = document.createElement("input");
+      duplicateUrl.className = "control";
+      duplicateUrl.type = "url";
+      duplicateUrl.placeholder = "Paste a product-page URL";
+      duplicateUrlLabel.appendChild(duplicateUrl);
+      const duplicateList = document.createElement("div");
+      duplicates.append(duplicateHeading, duplicateUrlLabel, duplicateList);
+      content.appendChild(duplicates);
+      function updateDuplicates() {
+        const values = new Set([
+          identifiers.elements.barcode.value,
+          ...intake.candidates.map((candidate) => candidate.fields.barcode),
+        ].map((value) => String(value || "").trim().toLowerCase()).filter(Boolean));
+        const urls = new Set([duplicateUrl.value.trim(),
+          ...productLinkList.querySelectorAll("[data-product-url]"),
+        ].map((value) => typeof value === "string" ? value : value.value.trim()).filter(Boolean));
+        const matches = ui.items.filter((item) =>
+          (item.barcode && values.has(item.barcode.trim().toLowerCase())) ||
+          (item.product_links || []).some((link) => link.product_url && urls.has(link.product_url.trim()))
+        );
+        duplicateList.replaceChildren();
+        const note = document.createElement("p");
+        note.className = "selection-hint";
+        note.textContent = matches.length
+          ? "Matching barcode or exact product URL. Check condition and details before increasing quantity."
+          : "No exact barcode or entered product URL matches in this workspace.";
+        duplicateList.appendChild(note);
+        matches.forEach((item) => {
+          appendAction(duplicateList, `${item.name} (${item.item_number}; quantity ${item.quantity})`, () => editItem(item));
+        });
+      }
+      identifiers.addEventListener("input", updateDuplicates);
+      duplicateUrl.addEventListener("input", updateDuplicates);
+      productLinkList.addEventListener("input", updateDuplicates);
+      updateDuplicates();
+
       const methodHeading = document.createElement("h3");
       methodHeading.textContent = "Choose one method to run";
       content.appendChild(methodHeading);
@@ -1524,7 +1568,36 @@
             notify("Display assignment saved.");
           } catch (error) { notify(error.message, true); select.value = device.item_id || ""; }
         });
-        details.append(title, status, select);
+        const mode = document.createElement("select");
+        mode.className = "control";
+        mode.setAttribute("aria-label", `Display mode for ${device.name}`);
+        mode.append(new Option("Text display", "text"), new Option("Generated label with QR", "label"), new Option("Uploaded image", "image"));
+        mode.value = device.display_mode;
+        mode.addEventListener("change", async () => {
+          try {
+            await api(`/api/esl/devices/${encodeURIComponent(device.id)}/mode`, {
+              method: "PUT", body: JSON.stringify({ mode: mode.value }),
+            });
+            await refreshData();
+            notify("Display mode saved.");
+          } catch (error) { notify(error.message, true); mode.value = device.display_mode; }
+        });
+        const upload = document.createElement("input");
+        upload.type = "file";
+        upload.accept = "image/jpeg,image/png,image/webp";
+        upload.setAttribute("aria-label", `Upload an image for ${device.name}`);
+        upload.addEventListener("change", async () => {
+          if (!upload.files.length) return;
+          const data = new FormData();
+          data.append("file", upload.files[0]);
+          upload.disabled = true;
+          try {
+            await api(`/api/esl/devices/${encodeURIComponent(device.id)}/image`, { method: "PUT", body: data });
+            await refreshData();
+            notify("Image uploaded and selected for this display.");
+          } catch (error) { notify(error.message, true); upload.disabled = false; upload.value = ""; }
+        });
+        details.append(title, status, select, mode, upload);
         const actions = document.createElement("div");
         appendAction(actions, "Revoke", async () => {
           if (!confirm("Revoke this display? It may keep showing its last price; clear it physically.")) return;
@@ -2226,11 +2299,25 @@
     }
 
     async function lookupSale(number) {
-      const workspace = ui.workspace;
-      const item = await api("/api/admin/labels/lookup", { method: "POST", body: JSON.stringify({ item_number: number }) });
-      if (workspace !== ui.workspace) return;
       stopSaleCamera();
-      showSaleItem(item);
+      const identifiers = (Array.isArray(number) ? number : [number])
+        .map((value) => String(value).trim().toLowerCase()).filter(Boolean);
+      const matches = ui.items.filter((item) =>
+        [item.item_number, item.barcode, item.model, item.manufacturer_part_number]
+          .some((value) => value && identifiers.includes(value.trim().toLowerCase()))
+      );
+      $("sale-result").hidden = true;
+      saleCamera.item = null;
+      const container = $("sale-matches");
+      container.replaceChildren();
+      const summary = document.createElement("p");
+      summary.textContent = matches.length
+        ? `${matches.length} possible match${matches.length === 1 ? "" : "es"}. Select an item and verify it before recording a sale.`
+        : "No matching inventory item. Check the identifier or use assisted intake.";
+      container.appendChild(summary);
+      matches.forEach((item) => appendAction(container,
+        `${item.name} · ${item.item_number} · ${item.condition_label} · quantity ${item.quantity}`,
+        () => showSaleItem(item)));
     }
 
     async function detectSaleCode() {
@@ -2238,7 +2325,7 @@
       try {
         const results = await saleCamera.detector.detect($("sale-camera-video"));
         if (!saleCamera.running) return;
-        const code = results.find((result) => result.rawValue.startsWith("IFS1-"));
+        const code = results.find((result) => result.rawValue);
         if (code) {
           saleCamera.running = false;
           await lookupSale(code.rawValue);
@@ -2268,12 +2355,15 @@
         await video.play();
         if (generation !== saleCamera.generation) return;
         saleCamera.detector = null;
-        if ("BarcodeDetector" in window && (await BarcodeDetector.getSupportedFormats()).includes("qr_code")) {
+        if ("BarcodeDetector" in window) {
+          const formats = (await BarcodeDetector.getSupportedFormats()).filter((format) => ["qr_code", "ean_13", "ean_8", "upc_a", "upc_e", "code_128", "code_39"].includes(format));
           if (generation !== saleCamera.generation) return;
-          saleCamera.detector = new BarcodeDetector({ formats: ["qr_code"] });
-          saleCamera.running = true;
-          $("sale-camera-status").textContent = "Point the camera at an inventory QR label.";
-          detectSaleCode();
+          if (formats.length) {
+            saleCamera.detector = new BarcodeDetector({ formats });
+            saleCamera.running = true;
+            $("sale-camera-status").textContent = "Point the camera at an inventory label or product barcode.";
+            detectSaleCode();
+          } else $("sale-camera-status").textContent = "Live scanning is unavailable. Capture a photo instead.";
         } else $("sale-camera-status").textContent = "Live scanning is unavailable in this browser. Capture a photo instead.";
       } catch (error) {
         stopSaleCamera();
@@ -2288,10 +2378,10 @@
       const data = new FormData();
       data.append("file", file);
       try {
-        const item = await api("/api/admin/labels/decode", { method: "POST", body: data });
+        const result = await api("/api/admin/identifiers/decode", { method: "POST", body: data });
         if (workspace !== ui.workspace) return;
-        stopSaleCamera();
-        showSaleItem(item);
+        $("sale-camera-status").textContent = `${result.notice} ${result.identifiers.join(", ")}`;
+        await lookupSale(result.identifiers);
       } catch (error) { notify(error.message, true); }
     }
     $("sale-camera-capture").addEventListener("click", () => {

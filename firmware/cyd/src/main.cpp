@@ -66,6 +66,42 @@ static void renderContent(JsonVariantConst content) {
     display.drawString(condition, 8, 145);
 }
 
+static bool renderImage(uint64_t version) {
+    WiFiClientSecure client;
+    client.setCACert(SERVER_CA_CERT);
+    client.setTimeout(5000);
+    HTTPClient http;
+    char versionText[24];
+    snprintf(versionText, sizeof(versionText), "%llu", static_cast<unsigned long long>(version));
+    String url = String(SERVER_URL) + "/api/esl/device/image?version=" + versionText;
+    if (!http.begin(client, url)) return false;
+    http.setTimeout(10000);
+    http.addHeader("Authorization", String("Bearer ") + DEVICE_TOKEN);
+    if (http.GET() != HTTP_CODE_OK || http.getSize() != 320 * 240 * 2) {
+        http.end();
+        return false;
+    }
+    uint8_t bytes[640];
+    uint16_t pixels[320];
+    WiFiClient *stream = http.getStreamPtr();
+    bool oldSwapBytes = display.getSwapBytes();
+    display.setSwapBytes(true);
+    for (int y = 0; y < 240; ++y) {
+        if (stream->readBytes(bytes, sizeof(bytes)) != sizeof(bytes)) {
+            display.setSwapBytes(oldSwapBytes);
+            http.end();
+            return false;
+        }
+        for (int x = 0; x < 320; ++x) {
+            pixels[x] = (static_cast<uint16_t>(bytes[x * 2]) << 8) | bytes[x * 2 + 1];
+        }
+        display.pushImage(0, y, 320, 1, pixels);
+    }
+    display.setSwapBytes(oldSwapBytes);
+    http.end();
+    return true;
+}
+
 static bool pollServer() {
     WiFiClientSecure client;
     client.setCACert(SERVER_CA_CERT);
@@ -97,7 +133,7 @@ static bool pollServer() {
     DeserializationError error = deserializeJson(response, http.getStream());
     http.end();
     if (error || !response["version"].is<uint64_t>() ||
-        (!response["content"].isNull() &&
+        (!response["content"].isNull() && response["content"]["image"] != true &&
          (!response["content"]["name"].is<const char *>() ||
           !response["content"]["condition"].is<const char *>() ||
           !response["content"]["price_cents"].is<uint64_t>() ||
@@ -108,7 +144,15 @@ static bool pollServer() {
     }
     uint64_t version = response["version"].as<uint64_t>();
     if (version != displayedVersion) {
-        renderContent(response["content"]);
+        if (response["content"]["image"].is<bool>() && response["content"]["image"].as<bool>()) {
+            if (!renderImage(version)) {
+                Serial.println("Could not retrieve display image");
+                showOffline();
+                return false;
+            }
+        } else {
+            renderContent(response["content"]);
+        }
         displayedVersion = version;
         offlineScreen = false;
     }

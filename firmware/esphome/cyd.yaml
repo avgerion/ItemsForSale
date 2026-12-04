@@ -1,0 +1,419 @@
+esphome:
+  name: inventory-label
+  friendly_name: Inventory label
+  min_version: 2026.11.0
+  on_boot:
+    priority: -100
+    then:
+      - lambda: |-
+          if (id(server_url).empty() || id(device_token).empty()) id(screen_page) = 1;
+      - component.update: screen
+
+esp32:
+  board: esp32dev
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: WARN
+
+api:
+  encryption:
+    key: !secret esphome_api_key
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+    encryption:
+
+wifi:
+  reboot_timeout: 0s
+  min_auth_mode: WPA2
+  ap:
+    password: !secret fallback_ap_password
+    ap_timeout: 0s
+
+time:
+  - platform: sntp
+    id: network_time
+
+http_request:
+  id: requests
+  verify_ssl: true
+  follow_redirects: false
+  timeout: 10s
+
+spi:
+  - id: lcd_spi
+    clk_pin: 14
+    mosi_pin: 13
+  - id: touch_spi
+    clk_pin: 25
+    miso_pin: 39
+    mosi_pin: 32
+
+output:
+  - platform: ledc
+    pin: 21
+    id: backlight
+
+light:
+  - platform: monochromatic
+    output: backlight
+    id: backlight_light
+    restore_mode: ALWAYS_ON
+    internal: true
+
+font:
+  - file: "gfonts://Roboto"
+    id: small_font
+    size: 15
+  - file: "gfonts://Roboto"
+    id: price_font
+    size: 32
+
+globals:
+  - id: server_url
+    type: std::string
+    restore_value: yes
+    max_restore_data_length: 200
+    initial_value: '""'
+  - id: device_token
+    type: std::string
+    restore_value: yes
+    max_restore_data_length: 100
+    initial_value: '""'
+  - id: wifi_ssid
+    type: std::string
+    initial_value: '""'
+  - id: wifi_password
+    type: std::string
+    initial_value: '""'
+  - id: edit_value
+    type: std::string
+    initial_value: '""'
+  - id: screen_page
+    type: int
+    initial_value: '0'
+  - id: edit_field
+    type: int
+    initial_value: '0'
+  - id: keyboard_mode
+    type: int
+    initial_value: '0'
+  - id: displayed_version
+    type: uint64_t
+    initial_value: '0'
+  - id: pending_version
+    type: uint64_t
+    initial_value: '0'
+  - id: screen_kind
+    type: int
+    initial_value: '0'
+  - id: item_name
+    type: std::string
+  - id: item_condition
+    type: std::string
+  - id: item_availability
+    type: std::string
+  - id: item_price
+    type: uint64_t
+    initial_value: '0'
+  - id: message
+    type: std::string
+    initial_value: '"Tap screen for setup"'
+
+touchscreen:
+  - platform: xpt2046
+    id: touch
+    display: screen
+    spi_id: touch_spi
+    cs_pin: 33
+    interrupt_pin: 36
+    threshold: 400
+    calibration:
+      x_min: 200
+      x_max: 3800
+      y_min: 200
+      y_max: 3800
+    transform:
+      swap_xy: true
+      mirror_x: true
+      mirror_y: true
+    on_touch:
+      - lambda: |-
+          int x = touch.x, y = touch.y;
+          if (id(screen_page) == 0) {
+            id(screen_page) = 1;
+          } else if (id(screen_page) == 1) {
+            if (y >= 30 && y < 150) {
+              int field = (y - 30) / 30;
+              id(edit_field) = field;
+              id(keyboard_mode) = 0;
+              if (field == 0) id(edit_value) = id(wifi_ssid);
+              if (field == 1) id(edit_value) = id(wifi_password);
+              if (field == 2) id(edit_value) = id(server_url);
+              if (field == 3) id(edit_value) = id(device_token);
+              id(screen_page) = 2;
+            } else if (y >= 155 && y < 195 && x < 160) {
+              if (id(wifi_ssid).empty()) id(message) = "Enter Wi-Fi SSID first";
+              else id(connect_wifi).execute();
+            } else if (y >= 155 && y < 195) {
+              id(displayed_version) = 0;
+              id(screen_page) = 0;
+              id(message) = "Waiting for server";
+              id(screen_kind) = 0;
+              id(poll_label).execute();
+            }
+          } else {
+            if (y >= 54 && y < 182) {
+              int row = (y - 54) / 32, col = x / 32;
+              if (col < 10) {
+                const char *lower[] = {"1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm_./"};
+                const char *upper[] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL-", "ZXCVBNM_./"};
+                const char *symbols[] = {"!@#$%^&*()", "[]{}<>?=+:", "'\"\\|~`;,-+", "_/ .012345"};
+                char ch = (id(keyboard_mode) == 2 ? symbols[row] : id(keyboard_mode) == 1 ? upper[row] : lower[row])[col];
+                size_t limit = id(edit_field) == 2 ? 200 : id(edit_field) == 3 ? 100 : id(edit_field) == 0 ? 32 : 63;
+                if (id(edit_value).size() < limit) id(edit_value) += ch;
+              }
+            } else if (y >= 190) {
+              int button = x / 64;
+              if (button == 0) id(keyboard_mode) = id(keyboard_mode) == 1 ? 0 : 1;
+              if (button == 1) id(keyboard_mode) = id(keyboard_mode) == 2 ? 0 : 2;
+              size_t limit = id(edit_field) == 2 ? 200 : id(edit_field) == 3 ? 100 : id(edit_field) == 0 ? 32 : 63;
+              if (button == 2 && id(edit_value).size() < limit) id(edit_value) += ' ';
+              if (button == 3 && !id(edit_value).empty()) id(edit_value).pop_back();
+              if (button == 4) {
+                if (id(edit_field) == 0) id(wifi_ssid) = id(edit_value);
+                if (id(edit_field) == 1) id(wifi_password) = id(edit_value);
+                if (id(edit_field) == 2) {
+                  if (id(edit_value).empty() ||
+                      (id(edit_value).size() > 8 && id(edit_value).rfind("https://", 0) == 0 &&
+                       id(edit_value).find_first_of(" @?#\\\r\n\t") == std::string::npos)) {
+                    while (!id(edit_value).empty() && id(edit_value).back() == '/') id(edit_value).pop_back();
+                    id(server_url) = id(edit_value);
+                    id(displayed_version) = 0;
+                  } else id(message) = "Server must use HTTPS";
+                }
+                if (id(edit_field) == 3) {
+                  id(device_token) = id(edit_value);
+                  id(displayed_version) = 0;
+                }
+                id(edit_value).clear();
+                id(screen_page) = 1;
+              }
+            }
+          }
+      - component.update: screen
+
+display:
+  - platform: mipi_spi
+    spi_id: lcd_spi
+    model: ST7789V
+    color_depth: 8
+    cs_pin: 15
+    dc_pin: 2
+    id: screen
+    dimensions:
+      height: 320
+      width: 240
+      offset_height: 0
+      offset_width: 0
+    rotation: 270
+    update_interval: never
+    auto_clear_enabled: false
+    lambda: |-
+      const auto black = Color(0, 0, 0);
+      const auto white = Color(255, 255, 255);
+      const auto blue = Color(20, 70, 120);
+      if (id(screen_page) == 0 && id(screen_kind) == 2) return;
+      it.fill(white);
+      if (id(screen_page) == 0) {
+        if (id(screen_kind) == 1) {
+          it.printf(8, 8, id(small_font), black, "%.32s", id(item_name).c_str());
+          if (id(item_availability) == "sold" || id(item_availability) == "hidden")
+            it.printf(8, 60, id(price_font), black, "%s", id(item_availability).c_str());
+          else
+            it.printf(8, 60, id(price_font), black, "$%llu.%02u",
+              (unsigned long long) (id(item_price) / 100), (unsigned) (id(item_price) % 100));
+          it.printf(8, 120, id(small_font), black, "%s", id(item_condition).c_str());
+          it.printf(8, 150, id(small_font), black, "%s", id(item_availability).c_str());
+        } else it.printf(8, 20, id(small_font), black, "%.40s", id(message).c_str());
+      } else if (id(screen_page) == 1) {
+        it.print(8, 6, id(small_font), black, "Setup - tap a field");
+        it.printf(8, 34, id(small_font), black, "Wi-Fi: %.25s", id(wifi_ssid).c_str());
+        it.print(8, 64, id(small_font), black, "Wi-Fi password: ********");
+        it.printf(8, 94, id(small_font), black, "Server: %.25s", id(server_url).c_str());
+        it.print(8, 124, id(small_font), black, "Device token: ********");
+        it.filled_rectangle(2, 155, 154, 38, blue);
+        it.filled_rectangle(163, 155, 154, 38, blue);
+        it.print(10, 164, id(small_font), white, "Connect Wi-Fi");
+        it.print(178, 164, id(small_font), white, "Show label");
+        it.printf(8, 206, id(small_font), black, "%.38s", id(message).c_str());
+      } else {
+        const char *titles[] = {"Wi-Fi SSID", "Wi-Fi password", "HTTPS server URL", "Device token"};
+        it.printf(5, 3, id(small_font), black, "%s", titles[id(edit_field)]);
+        std::string shown = (id(edit_field) == 1 || id(edit_field) == 3)
+          ? std::string(id(edit_value).size(), '*') : id(edit_value);
+        if (shown.size() > 35) shown = shown.substr(shown.size() - 35);
+        it.printf(5, 27, id(small_font), black, "%s", shown.c_str());
+        const char *lower[] = {"1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm_./"};
+        const char *upper[] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL-", "ZXCVBNM_./"};
+        const char *symbols[] = {"!@#$%^&*()", "[]{}<>?=+:", "'\"\\|~`;,-+", "_/ .012345"};
+        for (int row = 0; row < 4; row++) for (int col = 0; col < 10; col++) {
+          it.rectangle(col * 32, 54 + row * 32, 32, 32, black);
+          char key[2] = {(id(keyboard_mode) == 2 ? symbols[row] : id(keyboard_mode) == 1 ? upper[row] : lower[row])[col], 0};
+          it.print(col * 32 + 10, 60 + row * 32, id(small_font), black, key);
+        }
+        const char *buttons[] = {"Shift", "Sym", "Space", "Del", "Done"};
+        for (int col = 0; col < 5; col++) {
+          it.rectangle(col * 64, 190, 64, 40, black);
+          it.print(col * 64 + 4, 200, id(small_font), black, buttons[col]);
+        }
+      }
+
+script:
+  - id: connect_wifi
+    mode: restart
+    then:
+      - lambda: 'id(message) = "Connecting Wi-Fi...";'
+      - component.update: screen
+      - wifi.configure:
+          ssid: !lambda 'return id(wifi_ssid);'
+          password: !lambda 'return id(wifi_password);'
+          save: true
+          timeout: 30s
+          on_connect:
+            - lambda: |-
+                id(wifi_password).clear();
+                id(message) = "Wi-Fi connected";
+            - component.update: screen
+          on_error:
+            - lambda: 'id(message) = "Wi-Fi connection failed";'
+            - component.update: screen
+  - id: poll_label
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: 'return id(screen_page) == 0 && id(server_url).rfind("https://", 0) == 0 && !id(device_token).empty() && wifi::global_wifi_component->is_connected() && id(network_time).now().is_valid();'
+          then:
+            - http_request.post:
+                url: !lambda 'return id(server_url) + "/api/esl/device/poll";'
+                request_headers:
+                  Content-Type: application/json
+                  Authorization: !lambda |-
+                    static std::string header;
+                    header = "Bearer " + id(device_token);
+                    return header.c_str();
+                body: !lambda |-
+                  if (!id(displayed_version)) return std::string("{}");
+                  return std::string("{\"displayed_version\":") + std::to_string(id(displayed_version)) + "}";
+                capture_response: true
+                max_response_buffer_size: 2048
+                on_response:
+                  then:
+                    - lambda: |-
+                        if (id(screen_page) != 0) return;
+                        if (response->status_code != 200) {
+                          id(screen_kind) = 0;
+                          id(displayed_version) = 0;
+                          id(message) = "Server error - check price";
+                          id(screen).update();
+                          return;
+                        }
+                        bool valid = json::parse_json(body, [](JsonObject root) -> bool {
+                          if (!root["version"].is<uint64_t>()) return false;
+                          uint64_t version = root["version"].as<uint64_t>();
+                          if (version == id(displayed_version)) return true;
+                          id(pending_version) = version;
+                          if (root["content"].isNull()) {
+                            id(screen_kind) = 0;
+                            id(message) = "Unassigned";
+                            id(screen).update();
+                            id(displayed_version) = version;
+                          } else if (root["content"]["image"] == true) {
+                            id(fetch_image).execute();
+                          } else {
+                            JsonObject content = root["content"].as<JsonObject>();
+                            if (!content["name"].is<const char *>() || !content["condition"].is<const char *>() ||
+                                !content["availability"].is<const char *>() || !content["price_cents"].is<uint64_t>()) return false;
+                            id(item_name) = content["name"].as<std::string>();
+                            id(item_condition) = content["condition"].as<std::string>();
+                            id(item_availability) = content["availability"].as<std::string>();
+                            id(item_price) = content["price_cents"].as<uint64_t>();
+                            id(screen_kind) = 1;
+                            id(screen).update();
+                            id(displayed_version) = version;
+                          }
+                          return true;
+                        });
+                        if (!valid) {
+                          id(screen_kind) = 0;
+                          id(displayed_version) = 0;
+                          id(message) = "Invalid server response";
+                          id(screen).update();
+                        }
+                on_error:
+                  - lambda: |-
+                      id(screen_kind) = 0;
+                      id(displayed_version) = 0;
+                      id(message) = "Offline - check price";
+                      if (id(screen_page) == 0) id(screen).update();
+  - id: fetch_image
+    mode: single
+    then:
+      - http_request.get:
+          url: !lambda 'return id(server_url) + "/api/esl/device/image?version=" + std::to_string(id(pending_version));'
+          request_headers:
+            Authorization: !lambda |-
+              static std::string header;
+              header = "Bearer " + id(device_token);
+              return header.c_str();
+          capture_response: false
+          on_response:
+            then:
+              - lambda: |-
+                  if (id(screen_page) != 0) return;
+                  bool ok = response->status_code == 200 && response->content_length == 320 * 240 * 2;
+                  uint8_t row[640];
+                  for (int y = 0; ok && y < 240; y++) {
+                    auto result = http_request::http_read_fully(response.get(), row, sizeof(row), sizeof(row), 10000);
+                    if (result.status != http_request::HttpReadStatus::OK ||
+                        response->get_bytes_read() != static_cast<size_t>((y + 1) * sizeof(row))) {
+                      ok = false;
+                      break;
+                    }
+                    id(screen).draw_pixels_at(0, y, 320, 1, row, display::COLOR_BITNESS_565, true);
+                  }
+                  if (ok) {
+                    id(screen_kind) = 2;
+                    id(screen).update();
+                    id(displayed_version) = id(pending_version);
+                  } else {
+                    id(screen_kind) = 0;
+                    id(displayed_version) = 0;
+                    id(message) = "Image failed - check price";
+                    id(screen).update();
+                  }
+          on_error:
+            - lambda: |-
+                id(screen_kind) = 0;
+                id(displayed_version) = 0;
+                id(message) = "Image failed - check price";
+                if (id(screen_page) == 0) id(screen).update();
+
+interval:
+  - interval: 5s
+    then:
+      - lambda: |-
+          if (id(screen_page) != 0) return;
+          if (!wifi::global_wifi_component->is_connected() || !id(network_time).now().is_valid()) {
+            id(screen_kind) = 0;
+            id(displayed_version) = 0;
+            id(message) = wifi::global_wifi_component->is_connected()
+              ? "Waiting for time - check price" : "Offline - check price";
+            id(screen).update();
+          }
+      - script.execute: poll_label

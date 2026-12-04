@@ -7,3 +7,5 @@ data/
 keys/**
 firmware/cyd/.pio/
 firmware/cyd/include/ifs_device_config.h
+firmware/esphome/.esphome/
+firmware/esphome/secrets.yaml

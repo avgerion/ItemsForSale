@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Private system health</title>
+  <style>
+    body { font: 16px system-ui, sans-serif; color: #1d2939; background: #f7f8fa; margin: auto; max-width: 60rem; padding: 1rem; }
+    .checks { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 1rem; }
+    article { background: white; border-radius: .5rem; padding: 1rem; overflow-wrap: anywhere; }
+    button, a { min-height: 44px; }
+  </style>
+</head>
+<body>
+  <h1>Private system health</h1>
+  <p>These checks are a snapshot. Failed sign-in counts do not prove or rule out compromise.</p>
+  <p><a href="/manage">Return to management</a></p>
+  <button id="refresh" type="button">Refresh checks</button>
+  <p id="status" role="status">Loading…</p>
+  <div id="checks" class="checks"></div>
+  <script>
+    async function refresh() {
+      const status = document.getElementById("status");
+      try {
+        const response = await fetch("/api/admin/system/health", {cache: "no-store"});
+        if (!response.ok) throw new Error(`Request failed (${response.status})`);
+        const data = await response.json();
+        const checks = document.getElementById("checks");
+        checks.replaceChildren();
+        for (const [name, values] of Object.entries(data.checks)) {
+          const card = document.createElement("article");
+          const title = document.createElement("h2");
+          title.textContent = name.replaceAll("_", " ");
+          card.appendChild(title);
+          for (const [key, value] of Object.entries(values)) {
+            const line = document.createElement("p");
+            const formatted = key.endsWith("_bytes") && typeof value === "number"
+              ? `${(value / 1024 ** 3).toFixed(2)} GiB` : value;
+            line.textContent = `${key.replaceAll("_", " ")}: ${formatted}`;
+            card.appendChild(line);
+          }
+          checks.appendChild(card);
+        }
+        status.textContent = `Checked ${new Date(data.checked_at * 1000).toLocaleString()}`;
+      } catch (error) {
+        status.textContent = `Unable to load health: ${error.message}`;
+      }
+    }
+    document.getElementById("refresh").addEventListener("click", refresh);
+    refresh();
+  </script>
+</body>
+</html>

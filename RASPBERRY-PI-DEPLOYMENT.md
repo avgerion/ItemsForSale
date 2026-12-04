@@ -342,6 +342,8 @@ treasure.beyondthesystem.com {
 
 Caddy terminates browser HTTPS and obtains/renews a public certificate for each hostname. The Home Assistant and treasure backends use HTTPS too; Caddy verifies their certificates against the hostname set by `tls_server_name`. Use a certificate trusted by the Caddy host and valid for that hostname. Do not add `tls_insecure_skip_verify`. If either backend uses a private CA or self-signed certificate, configure that CA as trusted by Caddy rather than disabling verification. Caddy's `reverse_proxy` passes the request information needed by the app; do not add broad custom `X-Forwarded-*` headers or configure Uvicorn to trust arbitrary sources.
 
+The sale site's catch-all `reverse_proxy` already forwards the catalog, `/api/esl/device/poll`, `/api/esl/device/image`, and the protected monitoring routes. No separate unauthenticated device route is needed: the app requires a per-device bearer token over HTTPS. The detailed `/system-health` page requires the default owner account; `/api/monitoring/health` requires the separately configured monitoring token. Keep `/health` as the minimal public readiness endpoint. If your actual Caddyfile uses path-specific handlers, make sure these paths reach the app without bypassing its authentication, then validate the complete Caddyfile before reloading. Do not expose Uvicorn directly or log authorization headers.
+
 Validate and reload:
 
 ```bash

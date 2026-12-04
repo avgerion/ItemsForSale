@@ -88,6 +88,8 @@ CREATE TABLE IF NOT EXISTS esl_devices (
     displayed_version INTEGER NOT NULL DEFAULT 0,
     last_seen_at INTEGER,
     last_error TEXT NOT NULL DEFAULT '',
+    display_mode TEXT NOT NULL DEFAULT 'text',
+    image_data BLOB,
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_esl_owner ON esl_devices(owner_username);
@@ -98,6 +100,14 @@ CREATE TABLE IF NOT EXISTS admin_sessions (
     username TEXT NOT NULL,
     expires_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS security_events (
+    occurred_at INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    count INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (occurred_at, event_type)
+);
+CREATE INDEX IF NOT EXISTS idx_security_events_time ON security_events(occurred_at);
 
 CREATE TABLE IF NOT EXISTS user_accounts (
     username TEXT PRIMARY KEY COLLATE NOCASE,
@@ -228,6 +238,11 @@ def initialize_database() -> None:
                 connection.execute(
                     f"ALTER TABLE assisted_intakes ADD COLUMN {column} TEXT NOT NULL DEFAULT ''"
                 )
+        esl_columns = {row["name"] for row in connection.execute("PRAGMA table_info(esl_devices)")}
+        if "display_mode" not in esl_columns:
+            connection.execute("ALTER TABLE esl_devices ADD COLUMN display_mode TEXT NOT NULL DEFAULT 'text'")
+        if "image_data" not in esl_columns:
+            connection.execute("ALTER TABLE esl_devices ADD COLUMN image_data BLOB")
         _upgrade_item_product_links(connection)
         missing_labels = connection.execute(
             "SELECT id FROM items WHERE NOT EXISTS (SELECT 1 FROM item_labels WHERE item_id = items.id)"
