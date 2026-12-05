@@ -77,6 +77,12 @@ CREATE TABLE IF NOT EXISTS sale_events (
     CHECK (ends_at > starts_at)
 );
 
+CREATE TABLE IF NOT EXISTS catalog_contacts (
+    owner_username TEXT PRIMARY KEY,
+    contact_phone TEXT NOT NULL DEFAULT '',
+    contact_email TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS esl_devices (
     id TEXT PRIMARY KEY,
     owner_username TEXT NOT NULL,

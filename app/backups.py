@@ -127,6 +127,7 @@ def _scope_snapshot(connection: sqlite3.Connection, owner_username: str) -> None
         connection.execute("DELETE FROM items WHERE owner_username != ?", (owner_username,))
         connection.execute("DELETE FROM assisted_intakes WHERE owner_username != ?", (owner_username,))
         connection.execute("DELETE FROM sale_events WHERE owner_username != ?", (owner_username,))
+        connection.execute("DELETE FROM catalog_contacts WHERE owner_username != ?", (owner_username,))
         connection.execute(
             "DELETE FROM categories WHERE id NOT IN (SELECT category_id FROM items)"
         )

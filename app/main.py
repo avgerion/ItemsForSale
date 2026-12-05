@@ -7,6 +7,7 @@ import io
 import json
 import logging
 import os
+import re
 import sqlite3
 import secrets
 import shutil
@@ -135,6 +136,21 @@ class ItemStoreReference(BaseModel):
             self.store == "home_depot" and normalized_path.startswith("/s/")
         ):
             raise ValueError("Save a product page URL, not a retailer search page")
+        return self
+
+
+class CatalogContact(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    contact_phone: str = Field(default="", max_length=40)
+    contact_email: str = Field(default="", max_length=254)
+
+    @model_validator(mode="after")
+    def validate_contact(self) -> "CatalogContact":
+        if self.contact_phone and not re.fullmatch(r"\+?[0-9][0-9 ()\-.]{5,38}", self.contact_phone):
+            raise ValueError("Enter a text number using digits and optional +, spaces, parentheses, hyphens, or periods")
+        if self.contact_email and not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}", self.contact_email):
+            raise ValueError("Enter a valid email address")
         return self
 
 
@@ -573,6 +589,27 @@ def public_items(owner_username: str, search: str = "", category: str = "") -> l
             listing["photo_urls"] = [
                 f"/media/{photo['id']}?owner={quote(owner_username, safe='')}" for photo in photos
             ]
+            listing["retailer_links"] = []
+            for link in item_product_links(connection, row["id"]):
+                url = link["product_url"]
+                if not url:
+                    continue
+                try:
+                    parsed = urlsplit(url)
+                    host = (parsed.hostname or "").lower()
+                    if (host == "lowes.com" or host.endswith(".lowes.com")) and parsed.path.lower().startswith("/pd/"):
+                        store, label = "lowes", "Lowe's"
+                    elif (host == "homedepot.com" or host.endswith(".homedepot.com")) and parsed.path.lower().startswith("/p/"):
+                        store, label = "home_depot", "Home Depot"
+                    else:
+                        continue
+                    ItemStoreReference(store=store, product_url=url)
+                except ValueError:
+                    logger.warning("Skipping invalid public retailer reference for item %s", row["id"])
+                    continue
+                public_link = {"store": label, "url": url}
+                if public_link not in listing["retailer_links"]:
+                    listing["retailer_links"].append(public_link)
             result.append(listing)
     return result
 
@@ -608,6 +645,15 @@ def public_catalog_url(owner_username: str) -> str:
     if not base_url:
         return ""
     return f"{base_url}/catalog/{quote(owner_username, safe='')}"
+
+
+def catalog_contact(owner_username: str) -> dict | None:
+    with connect_db() as connection:
+        row = connection.execute(
+            "SELECT contact_phone, contact_email FROM catalog_contacts WHERE owner_username = ?",
+            (owner_username,),
+        ).fetchone()
+    return dict(row) if row else None
 
 
 @asynccontextmanager
@@ -832,11 +878,14 @@ def catalog_page(owner_username: str) -> str:
         for item in listings
     ]
     contacts = []
+    table_contacts = []
     label_links = []
-    first_contact = next(
-        (event for event in events if event["contact_phone"] or event["contact_email"]),
-        None,
-    )
+    first_contact = catalog_contact(owner_username)
+    if first_contact is None:
+        first_contact = next(
+            (event for event in events if event["contact_phone"] or event["contact_email"]),
+            None,
+        )
     for item in listings:
         label_url = f"/manage?owner={quote(owner_username, safe='')}&print_item={quote(item['id'], safe='')}"
         label_links.append(
@@ -844,20 +893,24 @@ def catalog_page(owner_username: str) -> str:
             'onclick="sessionStorage.setItem(\'items-for-sale-label-target\', this.search)">Print label</a>'
         )
         links = []
+        table_links = []
         catalog_url = public_catalog_url(owner_username)
         message = f"Hi, I'm interested in {item['name']}."
         if catalog_url:
             message += f" Browse: {catalog_url}"
         if first_contact and first_contact["contact_phone"]:
             encoded_message = quote(message)
-            phone = quote(first_contact["contact_phone"], safe="+")
-            links.append(f'<a href="sms:{phone}?body={encoded_message}">Text</a>')
+            phone = quote(re.sub(r"[ ().-]", "", first_contact["contact_phone"]), safe="+")
+            links.append(f'<a class="contact-link" href="sms:{phone}?body={encoded_message}">Text seller</a>')
+            table_links.append(f'<a href="sms:{phone}?body={encoded_message}">Text</a>')
         if first_contact and first_contact["contact_email"]:
             subject = quote(f"Question about {item['name']}")
             body = quote(message)
             email = quote(first_contact["contact_email"], safe="@.+-_")
-            links.append(f'<a href="mailto:{email}?subject={subject}&amp;body={body}">Email</a>')
-        contacts.append(" Â· ".join(links) or "â€”")
+            links.append(f'<a class="contact-link contact-secondary" href="mailto:{email}?subject={subject}&amp;body={body}">Email seller</a>')
+            table_links.append(f'<a href="mailto:{email}?subject={subject}&amp;body={body}">Email</a>')
+        contacts.append("".join(links))
+        table_contacts.append(" · ".join(table_links) or "—")
 
     source = ColumnDataSource(
         data={
@@ -871,19 +924,25 @@ def catalog_page(owner_username: str) -> str:
             "price": [f"${item['asking_price']:.2f}" for item in listings],
             "quantity": [str(item["available_quantity"]) for item in listings],
             "status": [item["availability_label"] for item in listings],
-            "contact": contacts,
+            "contact": table_contacts,
             "item_id": [item["id"] for item in listings],
             "label_link": label_links,
         }
     )
     filter_model = BooleanFilter(booleans=[True] * len(listings))
     view = CDSView(filter=filter_model)
-    search = TextInput(title="Search items", placeholder="Search by name, brand, model, or description")
-    category_filter = Select(title="Category", value="All categories", options=categories)
+    search = TextInput(title="Search items", placeholder="Try a brand, item, or model", sizing_mode="stretch_width")
+    category_filter = Select(title="Category", value="All categories", options=categories, sizing_mode="stretch_width")
+    condition_filter = Select(
+        title="Condition", value="All conditions",
+        options=["All conditions", *sorted({item["condition_label"] for item in listings})],
+        sizing_mode="stretch_width",
+    )
     availability_filter = Select(
         title="Availability",
         value="All statuses",
         options=["All statuses", "Available", "Reserved"],
+        sizing_mode="stretch_width",
     )
     callback = CustomJS(
         args={
@@ -891,28 +950,35 @@ def catalog_page(owner_username: str) -> str:
             "view": view,
             "search": search,
             "category": category_filter,
+            "condition": condition_filter,
             "availability": availability_filter,
         },
         code="""
             const query = search.value_input.trim().toLowerCase();
             const selectedCategory = category.value;
+            const selectedCondition = condition.value;
             const selectedAvailability = availability.value;
             const rows = source.data;
             const filter = view.filter;
             filter.booleans = rows.name.map((name, index) => {
                 const categoryMatches = selectedCategory === "All categories" || rows.category[index] === selectedCategory;
+                const conditionMatches = selectedCondition === "All conditions" || rows.condition[index] === selectedCondition;
                 const availabilityMatches = selectedAvailability === "All statuses" || rows.status[index] === selectedAvailability;
                 const text = [name, rows.brand[index], rows.model[index], rows.category[index], rows.condition[index], rows.description[index]].join(" ").toLowerCase();
-                const matches = categoryMatches && availabilityMatches && (!query || text.includes(query));
+                const matches = categoryMatches && conditionMatches && availabilityMatches && (!query || text.includes(query));
                 const card = document.getElementById(`catalog-item-${index}`);
                 if (card) card.hidden = !matches;
                 return matches;
             });
             filter.change.emit();
+            const count = filter.booleans.filter(Boolean).length;
+            document.getElementById("results-count").textContent = `${count} ${count === 1 ? "item" : "items"}`;
+            document.getElementById("no-results").hidden = count !== 0 || rows.name.length === 0;
         """,
     )
     search.js_on_change("value_input", callback)
     category_filter.js_on_change("value", callback)
+    condition_filter.js_on_change("value", callback)
     availability_filter.js_on_change("value", callback)
     table = DataTable(
         source=source,
@@ -943,29 +1009,45 @@ def catalog_page(owner_username: str) -> str:
         sessionStorage.setItem("items-for-sale-label-target", params.toString());
         window.location.assign("/manage");
     """))
-    script, divs = components([search, category_filter, availability_filter, table, print_selected])
-    filters = "".join(divs[:3])
-    table_and_print = "".join(divs[3:])
+    script, divs = components([search, category_filter, condition_filter, availability_filter, table, print_selected])
+    filters = "".join(f'<div class="filter-field">{component}</div>' for component in divs[:4])
+    table_and_print = "".join(divs[4:])
 
     item_cards = []
     for index, item in enumerate(listings):
         pictures = "".join(
-            f'<img src="{html.escape(url, quote=True)}" alt="{html.escape(item["name"], quote=True)}" loading="lazy">'
-            for url in item["photo_urls"]
-        ) or "<p>No public photos available.</p>"
-        details = " ".join(filter(None, (item["brand"], item["model"])))
+            f'<img src="{html.escape(url, quote=True)}" alt="{html.escape(item["name"], quote=True)} - photo {number}" loading="lazy">'
+            for number, url in enumerate(item["photo_urls"], 1)
+        ) or '<div class="photo-placeholder"><span aria-hidden="true">◇</span><p>No photo yet</p></div>'
+        details = " · ".join(filter(None, (item["brand"], item["model"])))
+        gallery_controls = (
+            '<div class="gallery-controls"><button type="button" data-gallery="-1" aria-label="Previous photo">←</button>'
+            f'<span>{len(item["photo_urls"])} photos</span><button type="button" data-gallery="1" aria-label="Next photo">→</button></div>'
+            if len(item["photo_urls"]) > 1 else ""
+        )
+        retailers = "".join(
+            f'<a href="{html.escape(link["url"], quote=True)}" target="_blank" rel="noopener noreferrer">'
+            f'{html.escape(link["store"])} <span aria-hidden="true">↗</span></a>'
+            for link in item["retailer_links"]
+        )
+        retail_section = (
+            f'<div class="retail-links"><span>Product details at</span>{retailers}</div>'
+            if retailers else ""
+        )
+        meta = f'<p class="item-meta">{html.escape(details)}</p>' if details else ""
         item_cards.append(
             f'<article class="item-card" id="catalog-item-{index}">'
+            f'<div class="photo-area"><div class="item-photos" tabindex="0" aria-label="Photos for {html.escape(item["name"], quote=True)}">{pictures}</div>{gallery_controls}</div>'
+            f'<div class="card-content"><div class="card-topline"><span class="category-label">{html.escape(item["category"])}</span>'
+            f'<span class="stock-label">{item["available_quantity"]} available</span></div>'
             f'<h3>{html.escape(item["name"])}</h3>'
-            f'<p>{html.escape(details)}</p>'
-            f'<p><strong>${item["asking_price"]:.2f}</strong> · {html.escape(item["condition_label"])}'
-            f' · {html.escape(item["availability_label"])} · {item["available_quantity"]} available</p>'
-            f'<p>{html.escape(item["description"])}</p>'
-            f'<div class="item-photos" tabindex="0" aria-label="Photos for {html.escape(item["name"], quote=True)}">{pictures}</div>'
-            f'{"<p>Swipe or scroll for more photos.</p>" if len(item["photo_urls"]) > 1 else ""}'
-            f'<p>{contacts[index]}</p></article>'
+            f'{meta}'
+            f'<div class="price-row"><strong>${item["asking_price"]:.2f}</strong><span>{html.escape(item["condition_label"])}</span></div>'
+            f'<p class="item-description">{html.escape(item["description"])}</p>'
+            f'<p class="availability">Status: {html.escape(item["availability_label"])}</p>{retail_section}'
+            f'<div class="contact-actions">{contacts[index] or "<span>Contact details not provided</span>"}</div></div></article>'
         )
-    item_section = "".join(item_cards) or "<p>No items are currently available.</p>"
+    item_section = "".join(item_cards) or '<p class="empty-state">No items are currently available. Please check back soon.</p>'
 
     event_cards = []
     for event in events:
@@ -985,42 +1067,123 @@ def catalog_page(owner_username: str) -> str:
             event_contacts.append(
                 f'<a href="mailto:{quote(event["contact_email"], safe="@.+-_")}?subject={quote(event["title"])}&amp;body={quote(event_message)}">Email about this sale</a>'
             )
-        contact_html = f"<p>{' Â· '.join(event_contacts)}</p>" if event_contacts else ""
+        contact_html = f"<p>{' · '.join(event_contacts)}</p>" if event_contacts else ""
         event_cards.append(
-            f'<article class="event"><h3>{html.escape(event["title"])}</h3><p>{start} â€“ {end} UTC</p>{address}{contact_html}</article>'
+            f'<article class="event"><span class="event-label">{"Happening now" if event["is_active"] else "Upcoming"}</span><h3>{html.escape(event["title"])}</h3><p>{start} – {end} UTC</p>{address}{contact_html}</article>'
         )
-    event_section = "".join(event_cards) or "<p>No upcoming garage-sale dates have been posted yet.</p>"
+    event_section = "".join(event_cards) or '<p class="event-empty">No upcoming sale dates yet. Browse the items below anytime.</p>'
     return f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#183c34">
   <title>Items for Sale</title>
   {CDN.render()}
   <style>
-    :root {{ color-scheme: light; font-family: system-ui, sans-serif; color: #1d2939; background: #f7f8fa; }}
-    body {{ margin: 0; }}
-    header {{ padding: 1.5rem max(1rem, calc((100vw - 1100px) / 2)); background: #173b57; color: white; }}
-    main {{ max-width: 1100px; margin: auto; padding: 1rem; }}
-    .events {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: .8rem; }}
-    .event {{ padding: 1rem; border-radius: .6rem; background: white; box-shadow: 0 1px 4px #0001; }}
-    .item-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr)); gap: 1rem; }}
-    .item-card {{ min-width: 0; padding: 1rem; background: white; border-radius: .6rem; overflow-wrap: anywhere; }}
-    .item-card[hidden] {{ display: none; }}
-    .item-photos {{ display: flex; gap: .5rem; overflow-x: auto; scroll-snap-type: x mandatory; }}
-    .item-photos img {{ width: 100%; max-height: 360px; object-fit: contain; flex: 0 0 100%; scroll-snap-align: start; }}
+    :root {{ color-scheme: light; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; color: #21362f; background: #f7f6f1; }}
+    * {{ box-sizing: border-box; }}
+    body {{ margin: 0; min-width: 0; }}
+    a {{ color: inherit; }}
+    button {{ font: inherit; cursor: pointer; }}
+    :focus-visible {{ outline: 3px solid #d99043; outline-offset: 3px; }}
+    .wrap {{ width: min(1200px, calc(100% - 40px)); margin: auto; }}
+    .site-header {{ background: #183c34; color: #fff; }}
+    .topbar {{ display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 1.25rem 0; border-bottom: 1px solid #ffffff24; }}
+    .brand {{ display: inline-flex; gap: .65rem; align-items: center; font-weight: 750; letter-spacing: -.03em; text-decoration: none; }}
+    .brand-mark {{ display: grid; place-items: center; width: 36px; height: 36px; border-radius: 12px; color: #183c34; background: #ddbb7d; font-size: 1.25rem; }}
+    .nav-links {{ display: flex; gap: 1.2rem; font-size: .85rem; font-weight: 600; }}
+    .nav-links a {{ color: #e0ebe5; text-decoration: none; }}
+    .hero {{ padding: clamp(2.4rem, 6vw, 5rem) 0; display: flex; justify-content: space-between; align-items: end; gap: 2rem; }}
+    .eyebrow {{ color: #dfc79c; font-size: .72rem; font-weight: 750; letter-spacing: .14em; text-transform: uppercase; }}
+    h1 {{ font-family: Georgia, serif; font-weight: 400; font-size: clamp(2.8rem, 7vw, 5.3rem); line-height: 1; letter-spacing: -.045em; margin: .6rem 0 1rem; max-width: 14ch; }}
+    .hero p {{ color: #d3e2d9; max-width: 49ch; line-height: 1.65; margin: 0; }}
+    .hero-count {{ flex: 0 0 auto; border-left: 1px solid #ffffff45; padding-left: 1.3rem; color: #d3e2d9; font-size: .85rem; }}
+    .hero-count strong {{ display: block; color: white; font-family: Georgia, serif; font-size: 2rem; font-weight: 400; }}
+    main {{ padding-bottom: 5rem; }}
+    .section-heading {{ display: flex; align-items: end; justify-content: space-between; gap: 1rem; margin: 2.8rem 0 1.2rem; }}
+    .section-heading h2 {{ font: 400 clamp(1.8rem, 4vw, 2.5rem)/1.1 Georgia, serif; letter-spacing: -.035em; margin: .3rem 0 0; }}
+    .section-heading .eyebrow {{ color: #6d806e; }}
+    .section-heading p {{ color: #65756d; margin: .4rem 0 0; font-size: .9rem; }}
+    .events {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: .8rem; }}
+    .event, .event-empty {{ margin: 0; padding: 1.15rem 1.35rem; background: #e9eee7; border-radius: 12px; line-height: 1.5; }}
+    .event h3 {{ margin: .35rem 0; font-size: 1rem; }}
+    .event p {{ font-size: .85rem; color: #4a6053; margin: .35rem 0; }}
+    .event-label {{ color: #59715e; text-transform: uppercase; letter-spacing: .09em; font-size: .65rem; font-weight: 800; }}
+    .event-empty {{ color: #617468; font-size: .9rem; }}
+    .filter-bar {{ display: grid; grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr)); gap: 1rem; padding: 1.2rem; background: white; border: 1px solid #e8e9e1; border-radius: 14px; margin-bottom: 1rem; }}
+    .filter-field {{ min-width: 0; }}
+    .results {{ color: #65756d; font-size: .85rem; margin: 1.3rem 0 .8rem; }}
+    .item-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 1.2rem; align-items: stretch; }}
+    .item-card {{ min-width: 0; overflow: hidden; background: #fff; border: 1px solid #e8e9e1; border-radius: 16px; box-shadow: 0 8px 26px #263e300a; overflow-wrap: anywhere; }}
+    [hidden] {{ display: none !important; }}
+    .photo-area {{ position: relative; background: #edeee9; }}
+    .item-photos {{ display: flex; overflow-x: auto; scroll-snap-type: x mandatory; scrollbar-width: thin; aspect-ratio: 4 / 3; }}
+    .item-photos img {{ width: 100%; height: 100%; object-fit: contain; flex: 0 0 100%; scroll-snap-align: start; }}
+    .photo-placeholder {{ flex: 0 0 100%; display: grid; place-content: center; text-align: center; color: #819087; }}
+    .photo-placeholder span {{ font-size: 2.5rem; }}
+    .photo-placeholder p {{ font-size: .85rem; margin: 0; }}
+    .gallery-controls {{ position: absolute; bottom: .7rem; right: .7rem; display: flex; align-items: center; gap: .4rem; padding: .25rem; background: #fffffff0; border-radius: 99px; font-size: .7rem; font-weight: 650; }}
+    .gallery-controls button {{ width: 36px; height: 36px; border: 0; border-radius: 50%; color: #1a4234; background: #edf2eb; font-size: 1.1rem; }}
+    .card-content {{ padding: 1.2rem; }}
+    .card-topline {{ display: flex; align-items: center; justify-content: space-between; gap: .5rem; font-size: .72rem; font-weight: 700; }}
+    .category-label {{ text-transform: uppercase; letter-spacing: .08em; color: #748679; }}
+    .stock-label {{ color: #356f49; background: #edf5eb; border-radius: 99px; padding: .35rem .65rem; white-space: nowrap; }}
+    .item-card h3 {{ font: 400 1.4rem/1.2 Georgia, serif; margin: .8rem 0 .3rem; letter-spacing: -.02em; }}
+    .item-meta, .availability {{ color: #78877d; font-size: .8rem; margin: .4rem 0; }}
+    .price-row {{ display: flex; align-items: center; gap: .8rem; margin: 1rem 0 .6rem; }}
+    .price-row strong {{ font-size: 1.45rem; letter-spacing: -.04em; }}
+    .price-row span {{ color: #785d3e; background: #f6f0e5; border-radius: 99px; padding: .35rem .65rem; font-size: .72rem; font-weight: 650; }}
+    .item-description {{ color: #55655b; line-height: 1.55; font-size: .88rem; white-space: pre-line; }}
+    .retail-links {{ border-top: 1px solid #edf0e9; margin-top: 1rem; padding-top: .9rem; display: flex; flex-wrap: wrap; align-items: center; gap: .55rem; font-size: .8rem; }}
+    .retail-links span:first-child {{ color: #7a8a7f; }}
+    .retail-links a {{ color: #275b45; font-weight: 700; text-underline-offset: 3px; }}
+    .contact-actions {{ display: flex; gap: .5rem; flex-wrap: wrap; margin-top: 1rem; }}
+    .contact-link {{ display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: .6rem 1rem; border-radius: 9px; background: #255741; color: white; font-size: .8rem; font-weight: 700; text-decoration: none; }}
+    .contact-secondary {{ background: #edf2eb; color: #28523e; }}
+    .contact-actions > span {{ color: #7b8a80; font-size: .8rem; }}
+    .empty-state {{ grid-column: 1 / -1; color: #66776c; background: white; padding: 2rem; text-align: center; border-radius: 14px; }}
+    .owner-tools {{ margin-top: 3rem; padding: 1rem; background: #fff; border: 1px solid #e8e9e1; border-radius: 12px; }}
+    .owner-tools summary {{ min-height: 44px; cursor: pointer; font-weight: 700; color: #53665a; }}
     .table-scroll {{ max-width: 100%; overflow-x: auto; }}
-    @media (max-width: 650px) {{ main {{ padding: .75rem; }} }}
+    footer {{ border-top: 1px solid #e3e7df; padding: 1.5rem 0; color: #78867d; font-size: .8rem; }}
+    @media (max-width: 750px) {{
+      .filter-bar {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+      .filter-field:first-child {{ grid-column: 1 / -1; }}
+      .hero {{ align-items: start; }} .hero-count {{ display: none; }}
+    }}
+    @media (max-width: 450px) {{ .wrap {{ width: calc(100% - 28px); }} .nav-links {{ gap: .7rem; font-size: .75rem; }} .filter-bar {{ gap: .7rem; }} }}
   </style>
 </head>
 <body>
-  <header><h1>Items for Sale</h1><p>Browse available items and find an upcoming garage sale.</p></header>
-  <main>
-    <section><h2>Garage-sale dates</h2><div class="events">{event_section}</div></section>
-    <section><h2>Browse inventory</h2>{filters}<h3>Item details and photos</h3><div class="item-grid">{item_section}</div>
-    <h3>Table view and owner tools</h3><div class="table-scroll">{table_and_print}</div></section>
+  <header class="site-header"><div class="wrap">
+    <div class="topbar"><a class="brand" href="#"><span class="brand-mark" aria-hidden="true">◇</span> Items for Sale</a>
+      <nav class="nav-links" aria-label="Catalog navigation"><a href="#browse">Browse items</a><a href="#sale-dates">Sale dates</a><a href="/manage">Owner sign in</a></nav></div>
+    <div class="hero"><div><span class="eyebrow">Good finds, close to home</span><h1>Something good is waiting.</h1>
+      <p>Browse local finds, explore the details, and get in touch about the items you love.</p></div>
+      <div class="hero-count"><strong>{len(listings)}</strong> items to discover</div></div>
+  </div></header>
+  <main class="wrap">
+    <section id="browse"><div class="section-heading"><div><span class="eyebrow">The collection</span><h2>Find your next favorite</h2><p>Each listing shows its condition and asking price.</p></div></div>
+      <div class="filter-bar">{filters}</div>
+      <p class="results" id="results-count" aria-live="polite">{len(listings)} {"item" if len(listings) == 1 else "items"}</p>
+      <p class="empty-state" id="no-results" hidden>No items match those filters. Try a different search or category.</p>
+      <div class="item-grid">{item_section}</div>
+      <details class="owner-tools" id="owner-tools"><summary>Table view &amp; owner label tools</summary><div class="table-scroll">{table_and_print}</div></details>
+    </section>
+    <section id="sale-dates"><div class="section-heading"><div><span class="eyebrow">Come say hello</span><h2>Garage-sale dates</h2><p>Addresses are shown during active sales.</p></div></div><div class="events">{event_section}</div></section>
   </main>
+  <footer><div class="wrap">Local finds, thoughtfully listed. Availability and prices may change.</div></footer>
   {script}
+  <script>
+    document.addEventListener("click", (event) => {{
+      const button = event.target.closest("[data-gallery]");
+      if (!button) return;
+      const gallery = button.closest(".photo-area").querySelector(".item-photos");
+      gallery.scrollBy({{left: Number(button.dataset.gallery) * gallery.clientWidth, behavior: "smooth"}});
+    }});
+    document.getElementById("owner-tools").addEventListener("toggle", () => window.dispatchEvent(new Event("resize")));
+  </script>
 </body>
 </html>"""
 
@@ -2110,6 +2273,28 @@ def list_admin_events(request: Request, username: Annotated[str, Depends(require
         }
         for row in rows
     ]
+
+
+@app.get("/api/admin/catalog-contact")
+def get_catalog_contact(request: Request, username: Annotated[str, Depends(require_admin)]) -> dict:
+    owner = workspace_owner(username, request)
+    contact = catalog_contact(owner)
+    return {"configured": contact is not None, **(contact or {"contact_phone": "", "contact_email": ""})}
+
+
+@app.put("/api/admin/catalog-contact")
+def set_catalog_contact(
+    contact: CatalogContact, request: Request, username: Annotated[str, Depends(require_admin)]
+) -> dict:
+    owner = workspace_owner(username, request)
+    with connect_db() as connection:
+        connection.execute(
+            "INSERT INTO catalog_contacts(owner_username, contact_phone, contact_email) VALUES (?, ?, ?) "
+            "ON CONFLICT(owner_username) DO UPDATE SET contact_phone = excluded.contact_phone, "
+            "contact_email = excluded.contact_email",
+            (owner, contact.contact_phone, contact.contact_email),
+        )
+    return {"configured": True, **contact.model_dump()}
 
 
 @app.post("/api/admin/events", status_code=status.HTTP_201_CREATED)

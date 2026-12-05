@@ -67,6 +67,12 @@ def public_health() -> dict:
                         "status": "ok" if response.status_code == expected and correct_type else "failed",
                         "http_status": response.status_code,
                     }
+                    if name == "public_esl_api":
+                        checks[name]["detail"] = (
+                            "Expected: the unauthenticated probe was rejected. Device credentials are not tested."
+                            if checks[name]["status"] == "ok" else
+                            "Expected an HTTP 401 JSON response to an unauthenticated probe."
+                        )
             except (httpx.HTTPError, httpx.InvalidURL):
                 checks[name] = {"status": "failed", "detail": "The public endpoint could not be reached over HTTPS."}
     return checks

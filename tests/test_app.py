@@ -129,8 +129,16 @@ def test_public_health_probes_expected_endpoints_without_credentials(monkeypatch
     checks = monitoring.public_health()
     assert checks["public_catalog"]["status"] == "ok"
     assert checks["public_esl_api"]["status"] == "ok"
+    assert "unauthenticated probe was rejected" in checks["public_esl_api"]["detail"]
+    assert "Device credentials are not tested" in checks["public_esl_api"]["detail"]
     assert [request.url.path for request in requests] == ["/", "/api/esl/device/poll"]
     assert all("authorization" not in request.headers for request in requests)
+    def unexpected_response(request):
+        return httpx.Response(200, headers={"content-type": "application/json"}, json={})
+    monkeypatch.setattr(monitoring.httpx, "Client", lambda **kwargs: real_client(transport=httpx.MockTransport(unexpected_response), **kwargs))
+    checks = monitoring.public_health()
+    assert checks["public_esl_api"]["status"] == "failed"
+    assert "Expected an HTTP 401 JSON response" in checks["public_esl_api"]["detail"]
     monkeypatch.setenv("PUBLIC_CATALOG_URL", "http://example.test")
     assert monitoring.public_health()["public_catalog"]["status"] == "unavailable"
 
@@ -2123,6 +2131,82 @@ def test_catalog_cards_show_only_selected_public_photos_and_escape_content(clien
     assert "Garage / shelf B" not in page
 
 
+def test_public_catalog_shows_only_safe_retailer_links_for_published_items(client, admin_headers):
+    item = create_item(client, admin_headers)
+    draft = create_item(client, admin_headers, name="Private item", is_published=False)
+    links = [
+        {"store": "lowes", "identifier": "private identifier", "product_number": "private number",
+         "product_url": "https://www.lowes.com/pd/lamp/123?color=blue&size=large"},
+        {"store": "Home Depot", "product_url": "https://www.homedepot.com/p/lamp/456"},
+        {"store": "amazon", "product_url": "https://www.amazon.com/dp/private"},
+    ]
+    assert client.patch(f"/api/admin/items/{item['id']}", headers=admin_headers, json={"product_links": links}).status_code == 200
+    assert client.patch(f"/api/admin/items/{draft['id']}", headers=admin_headers, json={"product_links": [
+        {"store": "lowes", "product_url": "https://www.lowes.com/pd/private/789"}
+    ]}).status_code == 200
+    with database.connect_db() as connection:
+        connection.execute(
+            "INSERT INTO item_product_links(id, item_id, store, identifier, product_url, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (str(uuid.uuid4()), item["id"], "lowes", "", "https://lowes.com.evil.example/p/123", "2026-01-01"),
+        )
+    listing = client.get("/api/public/items").json()[0]
+    assert {(link["store"], link["url"]) for link in listing["retailer_links"]} == {
+        ("Lowe's", links[0]["product_url"]), ("Home Depot", links[1]["product_url"]),
+    }
+    assert "private identifier" not in str(listing) and "private number" not in str(listing)
+    page = client.get("/").text
+    assert "www.lowes.com/pd/lamp/123?color=blue&amp;size=large" in page
+    assert "www.homedepot.com/p/lamp/456" in page
+    assert "lowes.com/pd/private/789" not in page and "lowes.com.evil.example" not in page
+    assert 'rel="noopener noreferrer"' in page
+
+
+def test_catalog_contact_works_without_events_and_is_scoped(client, admin_headers, monkeypatch):
+    seller_password = "seller password for testing 2026"
+    monkeypatch.setenv("INVENTORY_USERS", json.dumps({
+        "owner": hash_password("correct horse battery staple 2026"),
+        "seller": hash_password(seller_password),
+    }))
+    seller_headers = {"Authorization": "Basic " + base64.b64encode(f"seller:{seller_password}".encode()).decode()}
+    create_item(client, admin_headers, name="Owner lamp")
+    assert client.post("/api/admin/categories", headers=seller_headers, json={"name": "Lighting"}).status_code == 201
+    create_item(client, seller_headers, name="Seller lamp")
+    assert client.put("/api/admin/catalog-contact", json={"contact_email": "buyer@example.test"}).status_code == 401
+    assert client.put("/api/admin/catalog-contact", headers=admin_headers, json={
+        "contact_phone": "+1 (555) 123-4567", "contact_email": "owner@example.test",
+    }).status_code == 200
+    assert client.put("/api/admin/catalog-contact", headers=seller_headers, json={
+        "contact_email": "seller@example.test",
+    }).status_code == 200
+    owner_page = client.get("/").text
+    seller_page = client.get("/catalog/seller").text
+    assert "sms:+15551234567?body=" in owner_page and "mailto:owner@example.test?" in owner_page
+    assert "seller@example.test" not in owner_page
+    assert "mailto:seller@example.test?" in seller_page and "owner@example.test" not in seller_page
+    assert client.put("/api/admin/catalog-contact", headers=admin_headers, json={"contact_email": "bad@example.test?x=1"}).status_code == 422
+    assert client.put("/api/admin/catalog-contact", headers=admin_headers, json={"contact_phone": "555?body=bad"}).status_code == 422
+    assert client.get("/api/admin/catalog-contact", headers=admin_headers).json()["contact_email"] == "owner@example.test"
+    now = datetime.now(timezone.utc)
+    assert client.post("/api/admin/events", headers=admin_headers, json={
+        "title": "Upcoming sale", "starts_at": (now + timedelta(days=1)).isoformat(),
+        "ends_at": (now + timedelta(days=2)).isoformat(), "address": "Private until sale",
+        "contact_email": "event@example.test",
+    }).status_code == 201
+    assert client.put("/api/admin/catalog-contact", headers=admin_headers, json={}).status_code == 200
+    page = client.get("/").text
+    card = page.split('<article class="item-card"', 1)[1].split("</article>", 1)[0]
+    assert "mailto:" not in card and "Contact details not provided" in card
+    assert "mailto:event@example.test" in page and "Private until sale" not in page
+    response = client.get("/api/admin/backups/download", headers=admin_headers)
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        snapshot = sqlite3.connect(":memory:")
+        try:
+            snapshot.deserialize(archive.read("inventory.sqlite3"))
+            assert snapshot.execute("SELECT owner_username FROM catalog_contacts").fetchall() == [("owner",)]
+        finally:
+            snapshot.close()
+
+
 def test_identifier_photo_decodes_qr_and_reports_ocr_failure(client, admin_headers, monkeypatch):
     item = create_item(client, admin_headers)
     label = client.post("/api/admin/labels/print", headers=admin_headers, json={"item_ids": [item["id"]]}).json()[0]
@@ -2327,6 +2411,7 @@ def test_search_and_category_filters(client, admin_headers):
 
 
 def test_sale_address_is_returned_only_during_event_window(client, admin_headers, monkeypatch):
+    create_item(client, admin_headers)
     now = datetime.now(timezone.utc)
     payload = {
         "title": "Saturday garage sale",
@@ -2345,6 +2430,8 @@ def test_sale_address_is_returned_only_during_event_window(client, admin_headers
     assert "123 Main Street" in public_page.text
     assert "sms:" in public_page.text
     assert "mailto:" in public_page.text
+    card = public_page.text.split('<article class="item-card"', 1)[1].split("</article>", 1)[0]
+    assert "mailto:seller@example.test" in card
 
     from app import main
 

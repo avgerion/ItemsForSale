@@ -367,8 +367,8 @@
                       <label class="field-check field-wide"><input type="checkbox" id="is_published"> Publish this listing in the public catalog</label>
                     </div>
                     <section id="item-store-references" hidden>
-                      <h3>Store references <span class="badge badge-gray">Private</span></h3>
-                      <p class="selection-hint">Add a store product number, a product-page URL, or both. Search identifiers are the terms used to find previously confirmed links.</p>
+                      <h3>Store references</h3>
+                      <p class="selection-hint">Lowe's /pd/ and Home Depot /p/ product-page URLs appear on published listings regardless of store name. Other references, numbers, and search identifiers stay private. Check links for accuracy before publishing.</p>
                       <div id="item-store-reference-list" class="product-link-list"></div>
                       <datalist id="store-names"><option value="lowes">Lowe's</option><option value="home_depot">Home Depot</option><option value="ebay">eBay</option><option value="amazon">Amazon</option></datalist>
                       <button class="button" type="button" id="add-store-reference">Add store reference</button>
@@ -449,6 +449,13 @@
 
         <section class="section" id="view-events">
           <div class="page-heading"><div><p class="eyebrow">Meet your buyers</p><h1>Sale events</h1><p class="subheading">Share the dates and reveal your address only while each event is active.</p></div></div>
+          <section class="panel"><div class="panel-head"><div><h2 class="panel-title">Public catalog contact</h2><p class="panel-description">Buyers can contact you even when there is no sale event.</p></div></div><div class="panel-body">
+            <form id="catalog-contact-form"><div class="form-grid">
+              <label class="field">Text number<input class="control" id="catalog-contact-phone" type="tel" maxlength="40"></label>
+              <label class="field">Email<input class="control" id="catalog-contact-email" type="email" maxlength="254"></label>
+            </div><p class="selection-hint">These details will be public. Buyers use their own messaging app; the site does not send or store messages. Until you save this form, an upcoming event's contact is used if available. Save both fields blank to disable item contact links.</p>
+            <button class="button button-primary" type="submit">Save public contact</button></form>
+          </div></section>
           <div class="content-grid">
             <section class="panel"><div class="panel-head"><div><h2 class="panel-title">Scheduled events</h2><p class="panel-description">Expired events are kept privately but no longer shown to buyers.</p></div></div><div class="panel-body" id="events"><div class="empty">Loading events…</div></div></section>
             <section class="panel"><div class="panel-head"><div><h2 class="panel-title">Add an event</h2><p class="panel-description">Dates use your device's local time.</p></div></div><div class="panel-body">
@@ -1519,10 +1526,13 @@
     }
 
     async function refreshData() {
-      const [items, categories, events, intakes, providers, backupStatus, systemUpdateStatus, devices] = await Promise.all([
+      const [items, categories, events, intakes, providers, backupStatus, systemUpdateStatus, devices, contact] = await Promise.all([
         api("/api/admin/items"), api("/api/admin/categories"), api("/api/admin/events"), api("/api/admin/intakes"),
         api("/api/admin/intake-providers"), api("/api/admin/backups/status"), api("/api/admin/system/update"), api("/api/esl/devices"),
+        api("/api/admin/catalog-contact"),
       ]);
+      $("catalog-contact-phone").value = contact.contact_phone;
+      $("catalog-contact-email").value = contact.contact_email;
       ui.items = items;
       ui.devices = devices;
       ui.categories = categories;
@@ -2142,6 +2152,18 @@
     });
 
     function localDateTimeToIso(value) { return new Date(value).toISOString(); }
+    $("catalog-contact-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const button = event.currentTarget.querySelector('button[type="submit"]');
+      button.disabled = true;
+      try {
+        await api("/api/admin/catalog-contact", { method: "PUT", body: JSON.stringify({
+          contact_phone: $("catalog-contact-phone").value, contact_email: $("catalog-contact-email").value,
+        }) });
+        notify("Public catalog contact saved.");
+      } catch (error) { notify(error.message, true); }
+      finally { button.disabled = false; }
+    });
     $("event-form").addEventListener("submit", async (event) => {
       event.preventDefault();
       const start = $("event-start").value;
