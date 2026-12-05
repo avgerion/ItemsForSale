@@ -106,6 +106,8 @@ The sign-in form protects the management page and admin API; HTTP Basic credenti
 
 The `/manage` workspace provides an inventory dashboard with listing search and category/status filters, item create/edit and publication controls, private storage notes, photo upload and visibility management, owner-managed categories, garage-sale event scheduling, and assisted intake. Product images can be explicitly published; package/barcode photos remain private. The dashboard and its API are protected by the configured accounts. Each account sees only its own workspace unless `INVENTORY_AGENT_OWNERS` explicitly grants access to another user's workspace.
 
+In **Categories**, add subcategories under an existing category, such as Lighting → Pendant lights. Select one when creating or editing an item. The optional finish field accepts new values (for example, brushed nickel) and suggests finishes already used in that workspace. Buyers can search and filter by subcategory and finish; these fields are public on published listings. Changing a category clears the selected subcategory in the editor. Existing items remain in their current category until edited.
+
 In **Sale events → Public catalog contact**, save a text number and/or email address for item inquiries. These details are public and each link opens the buyer's own messaging app; the site does not send or store messages. Until the form is saved, item links use an upcoming event's contact if available. Saving both fields blank disables item contact links; event contacts remain separate.
 
 Drop JPEG, PNG, or WebP files onto the photo drop areas in **Assisted intake** or **Inventory → Photos**, or use the existing file picker. In intake, choose the photo type before dropping; in inventory, select an item and upload one photo at a time. Dropped files are not uploaded until you stage the intake or choose **Upload photo**. For an image dragged from another website, the browser may need to download its direct image URL; some sites or browsers block this. If it fails, save the image to your device and choose or drop that file instead. Only explicitly marked product photos can be public.
@@ -206,7 +208,7 @@ Workspace-scoped archives exclude registered accounts, invitations, and electron
 
 ## Inventory behavior
 
-- Categories are owner-managed and start with Lighting, Tools, and Home.
+- Categories and their one-level subcategories are owner-managed and start with Lighting, Tools, and Home.
 - Condition values are New/sealed, Open box, Used/good, Used/fair, and For parts/untested.
 - Availability values are Available, Reserved, Sold, and Hidden.
 - Reserved and sold quantities cannot exceed total quantity. Available quantity is derived.

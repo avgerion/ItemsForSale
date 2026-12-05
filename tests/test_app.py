@@ -2410,6 +2410,50 @@ def test_search_and_category_filters(client, admin_headers):
     assert "Availability" in client.get("/").text
 
 
+def test_subcategories_and_finishes_are_scoped_editable_and_searchable(client, admin_headers, monkeypatch):
+    seller_password = "seller password for testing 2026"
+    monkeypatch.setenv("INVENTORY_USERS", json.dumps({
+        "owner": hash_password("correct horse battery staple 2026"),
+        "seller": hash_password(seller_password),
+    }))
+    seller_headers = {"Authorization": "Basic " + base64.b64encode(f"seller:{seller_password}".encode()).decode()}
+    assert client.post("/api/admin/categories", headers=seller_headers, json={"name": "Lighting"}).status_code == 201
+    data = {"category": "Lighting", "name": "Pendant lights"}
+    assert client.post("/api/admin/subcategories", json=data).status_code == 401
+    assert client.post("/api/admin/subcategories", headers=admin_headers, json=data).status_code == 201
+    assert client.post("/api/admin/subcategories", headers=admin_headers, json=data).status_code == 409
+    assert client.get("/api/admin/subcategories", headers=seller_headers).json() == []
+    assert client.post("/api/admin/subcategories", headers=seller_headers, json=data).status_code == 201
+    item = create_item(client, admin_headers, subcategory="Pendant lights", finish="Brushed nickel")
+    assert item["subcategory"] == "Pendant lights" and item["finish"] == "Brushed nickel"
+    assert client.get("/api/public/items", params={"q": "nickel"}).json()[0]["id"] == item["id"]
+    assert client.get("/api/public/items", params={"q": "pendant lights"}).json()[0]["id"] == item["id"]
+    assert len(client.get("/api/public/items", params={"category": "Lighting", "subcategory": "pendant lights", "finish": "brushed nickel"}).json()) == 1
+    assert client.get("/api/public/items", params={"finish": "Black"}).json() == []
+    invalid = client.patch(f"/api/admin/items/{item['id']}", headers=admin_headers, json={"category": "Tools"})
+    assert invalid.status_code == 422
+    assert client.patch(f"/api/admin/items/{item['id']}", headers=admin_headers, json={
+        "category": "Tools", "subcategory": "", "finish": "Antique gold",
+    }).json()["finish"] == "Antique gold"
+    assert client.get("/api/public/items", params={"q": "nickel"}).json() == []
+    assert client.get("/api/public/items", params={"finish": "Antique gold"}).json()[0]["id"] == item["id"]
+    create_item(client, admin_headers, name="Unpublished", is_published=False, finish="Secret finish")
+    page = client.get("/").text
+    assert "Antique gold" in page and "Secret finish" not in page
+    assert client.post("/api/admin/subcategories", headers=seller_headers, json={"category": "Tools", "name": "Drills"}).status_code == 422
+    response = client.get("/api/admin/backups/download", headers=admin_headers)
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        snapshot = sqlite3.connect(":memory:")
+        try:
+            snapshot.deserialize(archive.read("inventory.sqlite3"))
+            assert snapshot.execute(
+                "SELECT categories.owner_username, subcategories.name FROM subcategories "
+                "JOIN categories ON categories.id = subcategories.category_id"
+            ).fetchall() == [("owner", "Pendant lights")]
+        finally:
+            snapshot.close()
+
+
 def test_sale_address_is_returned_only_during_event_window(client, admin_headers, monkeypatch):
     create_item(client, admin_headers)
     now = datetime.now(timezone.utc)

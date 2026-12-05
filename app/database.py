@@ -25,6 +25,13 @@ CREATE TABLE IF NOT EXISTS categories (
     UNIQUE(owner_username, name)
 );
 
+CREATE TABLE IF NOT EXISTS subcategories (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    category_id INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+    name TEXT NOT NULL COLLATE NOCASE,
+    UNIQUE(category_id, name)
+);
+
 CREATE TABLE IF NOT EXISTS items (
     id TEXT PRIMARY KEY,
     owner_username TEXT NOT NULL,
@@ -34,6 +41,8 @@ CREATE TABLE IF NOT EXISTS items (
     manufacturer_part_number TEXT NOT NULL DEFAULT '',
     barcode TEXT NOT NULL DEFAULT '',
     category_id INTEGER REFERENCES categories(id) ON DELETE RESTRICT,
+    subcategory TEXT NOT NULL DEFAULT '',
+    finish TEXT NOT NULL DEFAULT '',
     description TEXT NOT NULL DEFAULT '',
     condition TEXT NOT NULL CHECK (condition IN ('new_sealed', 'open_box', 'used_good', 'used_fair', 'for_parts_untested')),
     quantity INTEGER NOT NULL CHECK (quantity >= 1),
@@ -236,6 +245,10 @@ def initialize_database() -> None:
                 connection.execute(
                     f"ALTER TABLE {table_name} ADD COLUMN manufacturer_part_number TEXT NOT NULL DEFAULT ''"
                 )
+        item_columns = {row["name"] for row in connection.execute("PRAGMA table_info(items)")}
+        for column in ("subcategory", "finish"):
+            if column not in item_columns:
+                connection.execute(f"ALTER TABLE items ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         intake_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(assisted_intakes)")
         }

@@ -351,6 +351,8 @@
                     <div class="form-grid">
                       <label class="field field-wide">Item name<input class="control" required id="name" maxlength="200" placeholder="e.g. LED pendant light"></label>
                       <label class="field">Category<select class="control" required id="category"></select></label>
+                      <label class="field">Subcategory<select class="control" id="subcategory"><option value="">No subcategory</option></select></label>
+                      <label class="field">Finish<input class="control" id="finish" list="finish-options" maxlength="120" placeholder="e.g. brushed nickel"><datalist id="finish-options"></datalist></label>
                       <label class="field">Condition<select class="control" id="condition"><option value="new_sealed">New/sealed</option><option value="open_box">Open box</option><option value="used_good">Used/good</option><option value="used_fair">Used/fair</option><option value="for_parts_untested">For parts/untested</option></select></label>
                       <label class="field">Brand<input class="control" id="brand" maxlength="120" placeholder="Optional"></label>
                       <label class="field">Model<input class="control" id="model" maxlength="120" placeholder="Optional"></label>
@@ -491,7 +493,8 @@
             <section class="panel"><div class="panel-head"><div><h2 class="panel-title">Your categories</h2><p class="panel-description">Categories currently available when adding an item.</p></div></div><div class="panel-body" id="category-list"><div class="empty">Loading categories…</div></div></section>
             <section class="panel"><div class="panel-head"><div><h2 class="panel-title">Add a category</h2><p class="panel-description">Keep names simple so buyers can filter quickly.</p></div></div><div class="panel-body">
               <form id="category-form"><label class="field">Category name<input class="control" required id="new-category" maxlength="80" placeholder="e.g. Lighting"></label><button class="button button-primary" type="submit">Add category</button></form>
-              <p class="helper" style="margin-top:16px">Categories cannot be removed or renamed in this version. Keep names consistent so buyer filters stay clear.</p>
+              <form id="subcategory-form" class="event-form"><label class="field">Parent category<select class="control" id="subcategory-parent" required></select></label><label class="field">Subcategory name<input class="control" required id="new-subcategory" maxlength="80" placeholder="e.g. Ceiling lights"></label><button class="button button-primary" type="submit">Add subcategory</button></form>
+              <p class="helper" style="margin-top:16px">Categories and subcategories cannot be removed or renamed in this version. Finishes can be typed when editing an item and reused on other items.</p>
             </div></section>
           </div>
         </section>
@@ -538,11 +541,11 @@
   <div id="print-output" hidden></div>
   <script>
     const $ = (id) => document.getElementById(id);
-    const ui = { items: [], devices: [], categories: [], events: [], intakes: [], providers: [], backupStatus: null, systemUpdateStatus: null, workspaces: [], workspace: "", activeIntake: null, selectedFieldSources: {}, selectedItem: null, noticeTimer: null };
+    const ui = { items: [], devices: [], categories: [], subcategories: [], events: [], intakes: [], providers: [], backupStatus: null, systemUpdateStatus: null, workspaces: [], workspace: "", activeIntake: null, selectedFieldSources: {}, selectedItem: null, noticeTimer: null };
     const labelSelection = new Set();
     let labelRevision = 0;
     const saleCamera = { stream: null, detector: null, running: false, item: null, generation: 0 };
-    const fieldNames = ["name", "category", "brand", "model", "manufacturer_part_number", "barcode", "condition", "quantity", "reserved_quantity", "sold_quantity", "asking_price", "availability", "storage_location", "description", "private_notes", "is_published"];
+    const fieldNames = ["name", "category", "subcategory", "finish", "brand", "model", "manufacturer_part_number", "barcode", "condition", "quantity", "reserved_quantity", "sold_quantity", "asking_price", "availability", "storage_location", "description", "private_notes", "is_published"];
 
     async function api(url, options = {}) {
       const headers = { ...(options.body instanceof FormData ? {} : { "Content-Type": "application/json" }), ...(ui.workspace ? { "X-Inventory-Owner": ui.workspace } : {}), ...(options.headers || {}) };
@@ -715,7 +718,7 @@
       const category = $("item-category-filter").value;
       const status = $("item-status-filter").value;
       return ui.items.filter((item) => {
-        const searchText = [item.name, item.brand, item.model, item.manufacturer_part_number, item.barcode, item.category, item.description, item.storage_location, ...(item.product_links || []).flatMap((link) => [link.store, link.product_number, link.identifier])].join(" ").toLowerCase();
+        const searchText = [item.name, item.brand, item.model, item.manufacturer_part_number, item.barcode, item.category, item.subcategory, item.finish, item.description, item.storage_location, ...(item.product_links || []).flatMap((link) => [link.store, link.product_number, link.identifier])].join(" ").toLowerCase();
         return (!query || searchText.includes(query)) && (!category || item.category === category) && (!status || item.availability === status);
       });
     }
@@ -829,6 +832,13 @@
         $("category").appendChild(option);
       });
       if (ui.categories.includes(current)) $("category").value = current;
+      const parent = $("subcategory-parent");
+      const parentValue = parent.value;
+      parent.replaceChildren(...ui.categories.map((name) => new Option(name, name)));
+      if (ui.categories.includes(parentValue)) parent.value = parentValue;
+      renderSubcategoryOptions();
+      const finishes = [...new Set(ui.items.map((item) => item.finish).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+      $("finish-options").replaceChildren(...finishes.map((name) => new Option(name, name)));
       const filter = $("item-category-filter");
       const selected = filter.value;
       filter.replaceChildren(new Option("All categories", ""));
@@ -847,6 +857,8 @@
         const title = document.createElement("span");
         title.className = "category-name";
         title.textContent = name;
+        const children = ui.subcategories.filter((entry) => entry.category === name).map((entry) => entry.name);
+        if (children.length) title.textContent += ` · ${children.join(", ")}`;
         const count = ui.items.filter((item) => item.category === name).length;
         const badge = document.createElement("span");
         badge.className = "badge";
@@ -855,6 +867,13 @@
         list.appendChild(row);
       });
     }
+
+    function renderSubcategoryOptions(selected = $("subcategory").value) {
+      const names = ui.subcategories.filter((entry) => entry.category === $("category").value).map((entry) => entry.name);
+      $("subcategory").replaceChildren(new Option("No subcategory", ""), ...names.map((name) => new Option(name, name)));
+      if (names.includes(selected)) $("subcategory").value = selected;
+    }
+    $("category").addEventListener("change", () => renderSubcategoryOptions(""));
 
     function formatDate(value) {
       return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(value));
@@ -1515,6 +1534,7 @@
         $(field).value = candidate.fields[field];
         ui.selectedFieldSources[field] = candidate.id;
       });
+      renderSubcategoryOptions("");
       $("item-intake-id").value = intake.id;
       $("item-legend").textContent = "Review staged item";
       $("save-item").textContent = "Create private draft";
@@ -1526,16 +1546,18 @@
     }
 
     async function refreshData() {
-      const [items, categories, events, intakes, providers, backupStatus, systemUpdateStatus, devices, contact] = await Promise.all([
+      const [items, categories, events, intakes, providers, backupStatus, systemUpdateStatus, devices, contact, subcategories] = await Promise.all([
         api("/api/admin/items"), api("/api/admin/categories"), api("/api/admin/events"), api("/api/admin/intakes"),
         api("/api/admin/intake-providers"), api("/api/admin/backups/status"), api("/api/admin/system/update"), api("/api/esl/devices"),
         api("/api/admin/catalog-contact"),
+        api("/api/admin/subcategories"),
       ]);
       $("catalog-contact-phone").value = contact.contact_phone;
       $("catalog-contact-email").value = contact.contact_email;
       ui.items = items;
       ui.devices = devices;
       ui.categories = categories;
+      ui.subcategories = subcategories;
       ui.events = events;
       ui.intakes = intakes;
       ui.providers = providers;
@@ -1739,6 +1761,7 @@
       $("asking_price").value = 0;
       $("is_published").disabled = false;
       if (ui.categories.length) $("category").value = ui.categories[0];
+      renderSubcategoryOptions("");
       $("save-item").textContent = "Save item";
     }
 
@@ -1786,6 +1809,8 @@
       $("item-intake-id").value = "";
       $("is_published").disabled = false;
       $("item-id").value = item.id;
+      $("category").value = item.category;
+      renderSubcategoryOptions(item.subcategory || "");
       fieldNames.forEach((name) => {
         if ($(name).type === "checkbox") $(name).checked = item[name];
         else $(name).value = item[name] ?? "";
@@ -2148,6 +2173,17 @@
         $("category-form").reset();
         await refreshData();
         notify("Category added.");
+      } catch (error) { notify(error.message, true); }
+    });
+    $("subcategory-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      try {
+        await api("/api/admin/subcategories", { method: "POST", body: JSON.stringify({
+          category: $("subcategory-parent").value, name: $("new-subcategory").value,
+        }) });
+        $("new-subcategory").value = "";
+        await refreshData();
+        notify("Subcategory added.");
       } catch (error) { notify(error.message, true); }
     });
 

@@ -175,6 +175,8 @@ class ItemCreate(BaseModel):
     manufacturer_part_number: str = Field(default="", max_length=120)
     barcode: str = Field(default="", max_length=80)
     category: str = Field(min_length=1, max_length=80)
+    subcategory: str = Field(default="", max_length=80)
+    finish: str = Field(default="", max_length=120)
     description: str = Field(default="", max_length=3000)
     condition: Condition
     quantity: int = Field(default=1, ge=1, le=100_000)
@@ -204,6 +206,8 @@ class ItemUpdate(BaseModel):
     manufacturer_part_number: str | None = Field(default=None, max_length=120)
     barcode: str | None = Field(default=None, max_length=80)
     category: str | None = Field(default=None, min_length=1, max_length=80)
+    subcategory: str | None = Field(default=None, max_length=80)
+    finish: str | None = Field(default=None, max_length=120)
     description: str | None = Field(default=None, max_length=3000)
     condition: Condition | None = None
     quantity: int | None = Field(default=None, ge=1, le=100_000)
@@ -287,6 +291,10 @@ class CategoryCreate(BaseModel):
     name: str = Field(min_length=1, max_length=80)
 
 
+class SubcategoryCreate(CategoryCreate):
+    category: str = Field(min_length=1, max_length=80)
+
+
 class SaleEventCreate(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -346,6 +354,18 @@ def category_id(connection: sqlite3.Connection, name: str, owner_username: str) 
     return int(row["id"])
 
 
+def validate_subcategory(connection: sqlite3.Connection, category: int, name: str) -> str:
+    if not name:
+        return ""
+    row = connection.execute(
+        "SELECT name FROM subcategories WHERE category_id = ? AND name = ? COLLATE NOCASE",
+        (category, name),
+    ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=422, detail="Choose a subcategory belonging to the selected category")
+    return row["name"]
+
+
 def normalize_availability(
     current: str,
     quantity: int,
@@ -370,6 +390,8 @@ def item_record(row: sqlite3.Row, *, include_private: bool) -> dict:
         "brand": row["brand"],
         "model": row["model"],
         "category": row["category"],
+        "subcategory": row["subcategory"],
+        "finish": row["finish"],
         "description": row["description"],
         "condition": row["condition"],
         "condition_label": CONDITION_LABELS[row["condition"]],
@@ -507,16 +529,17 @@ def insert_inventory_item(
     now = timestamp()
     item_id = str(uuid.uuid4())
     cat_id = category_id(connection, item.category, owner_username)
+    subcategory = validate_subcategory(connection, cat_id, item.subcategory)
     availability = normalize_availability(
         item.availability, item.quantity, item.reserved_quantity, item.sold_quantity
     )
     connection.execute(
         """
         INSERT INTO items (
-            id, owner_username, name, brand, model, manufacturer_part_number, barcode, category_id, description, condition,
+            id, owner_username, name, brand, model, manufacturer_part_number, barcode, category_id, subcategory, finish, description, condition,
             quantity, reserved_quantity, sold_quantity, availability, asking_price_cents,
             private_notes, storage_location, is_published, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             item_id,
@@ -527,6 +550,8 @@ def insert_inventory_item(
             item.manufacturer_part_number,
             item.barcode,
             cat_id,
+            subcategory,
+            item.finish,
             item.description,
             item.condition,
             item.quantity,
@@ -545,7 +570,7 @@ def insert_inventory_item(
     return item_id, item_record(fetch_item(connection, item_id, owner_username), include_private=True)
 
 
-def public_items(owner_username: str, search: str = "", category: str = "") -> list[dict]:
+def public_items(owner_username: str, search: str = "", category: str = "", subcategory: str = "", finish: str = "") -> list[dict]:
     clauses = [
         "items.is_published = 1",
         "items.availability IN ('available', 'reserved')",
@@ -556,13 +581,20 @@ def public_items(owner_username: str, search: str = "", category: str = "") -> l
     if search.strip():
         clauses.append(
             "(items.name LIKE ? COLLATE NOCASE OR items.brand LIKE ? COLLATE NOCASE "
-            "OR items.model LIKE ? COLLATE NOCASE OR items.description LIKE ? COLLATE NOCASE)"
+            "OR items.model LIKE ? COLLATE NOCASE OR items.description LIKE ? COLLATE NOCASE "
+            "OR items.subcategory LIKE ? COLLATE NOCASE OR items.finish LIKE ? COLLATE NOCASE)"
         )
         value = f"%{search.strip()}%"
-        parameters.extend([value, value, value, value])
+        parameters.extend([value, value, value, value, value, value])
     if category.strip():
         clauses.append("categories.name = ? COLLATE NOCASE")
         parameters.append(category.strip())
+    if subcategory.strip():
+        clauses.append("items.subcategory = ? COLLATE NOCASE")
+        parameters.append(subcategory.strip())
+    if finish.strip():
+        clauses.append("items.finish = ? COLLATE NOCASE")
+        parameters.append(finish.strip())
 
     with connect_db() as connection:
         rows = connection.execute(
@@ -777,8 +809,10 @@ def list_public_items(
     owner: Annotated[str, Query(min_length=1, max_length=120)] = DEFAULT_OWNER,
     q: Annotated[str, Query(max_length=200)] = "",
     category: Annotated[str, Query(max_length=80)] = "",
+    subcategory: Annotated[str, Query(max_length=80)] = "",
+    finish: Annotated[str, Query(max_length=120)] = "",
 ) -> list[dict]:
-    return public_items(validate_public_owner(owner), q, category)
+    return public_items(validate_public_owner(owner), q, category, subcategory, finish)
 
 
 @app.get("/api/public/categories")
@@ -919,6 +953,8 @@ def catalog_page(owner_username: str) -> str:
             "brand": [item["brand"] for item in listings],
             "model": [item["model"] for item in listings],
             "category": [item["category"] for item in listings],
+            "subcategory": [item["subcategory"] for item in listings],
+            "finish": [item["finish"] for item in listings],
             "description": [item["description"] for item in listings],
             "condition": [item["condition_label"] for item in listings],
             "price": [f"${item['asking_price']:.2f}" for item in listings],
@@ -933,6 +969,17 @@ def catalog_page(owner_username: str) -> str:
     view = CDSView(filter=filter_model)
     search = TextInput(title="Search items", placeholder="Try a brand, item, or model", sizing_mode="stretch_width")
     category_filter = Select(title="Category", value="All categories", options=categories, sizing_mode="stretch_width")
+    subcategory_filter = Select(
+        title="Subcategory", value="", options=[("", "All subcategories"), *[
+            (json.dumps([category, name], ensure_ascii=False), f"{category} · {name}")
+            for category, name in sorted({(item["category"], item["subcategory"]) for item in listings if item["subcategory"]})
+        ]], sizing_mode="stretch_width",
+    )
+    finish_filter = Select(
+        title="Finish", value="", options=[("", "All finishes"), *[
+            (name, name) for name in sorted({item["finish"] for item in listings if item["finish"]}, key=str.casefold)
+        ]], sizing_mode="stretch_width",
+    )
     condition_filter = Select(
         title="Condition", value="All conditions",
         options=["All conditions", *sorted({item["condition_label"] for item in listings})],
@@ -950,22 +997,28 @@ def catalog_page(owner_username: str) -> str:
             "view": view,
             "search": search,
             "category": category_filter,
+            "subcategory": subcategory_filter,
+            "finish": finish_filter,
             "condition": condition_filter,
             "availability": availability_filter,
         },
         code="""
             const query = search.value_input.trim().toLowerCase();
             const selectedCategory = category.value;
+            const selectedSubcategory = subcategory.value ? JSON.parse(subcategory.value) : null;
+            const selectedFinish = finish.value;
             const selectedCondition = condition.value;
             const selectedAvailability = availability.value;
             const rows = source.data;
             const filter = view.filter;
             filter.booleans = rows.name.map((name, index) => {
                 const categoryMatches = selectedCategory === "All categories" || rows.category[index] === selectedCategory;
+                const subcategoryMatches = !selectedSubcategory || (rows.category[index] === selectedSubcategory[0] && rows.subcategory[index] === selectedSubcategory[1]);
+                const finishMatches = !selectedFinish || rows.finish[index] === selectedFinish;
                 const conditionMatches = selectedCondition === "All conditions" || rows.condition[index] === selectedCondition;
                 const availabilityMatches = selectedAvailability === "All statuses" || rows.status[index] === selectedAvailability;
-                const text = [name, rows.brand[index], rows.model[index], rows.category[index], rows.condition[index], rows.description[index]].join(" ").toLowerCase();
-                const matches = categoryMatches && conditionMatches && availabilityMatches && (!query || text.includes(query));
+                const text = [name, rows.brand[index], rows.model[index], rows.category[index], rows.subcategory[index], rows.finish[index], rows.condition[index], rows.description[index]].join(" ").toLowerCase();
+                const matches = categoryMatches && subcategoryMatches && finishMatches && conditionMatches && availabilityMatches && (!query || text.includes(query));
                 const card = document.getElementById(`catalog-item-${index}`);
                 if (card) card.hidden = !matches;
                 return matches;
@@ -978,6 +1031,8 @@ def catalog_page(owner_username: str) -> str:
     )
     search.js_on_change("value_input", callback)
     category_filter.js_on_change("value", callback)
+    subcategory_filter.js_on_change("value", callback)
+    finish_filter.js_on_change("value", callback)
     condition_filter.js_on_change("value", callback)
     availability_filter.js_on_change("value", callback)
     table = DataTable(
@@ -1009,9 +1064,9 @@ def catalog_page(owner_username: str) -> str:
         sessionStorage.setItem("items-for-sale-label-target", params.toString());
         window.location.assign("/manage");
     """))
-    script, divs = components([search, category_filter, condition_filter, availability_filter, table, print_selected])
-    filters = "".join(f'<div class="filter-field">{component}</div>' for component in divs[:4])
-    table_and_print = "".join(divs[4:])
+    script, divs = components([search, category_filter, subcategory_filter, finish_filter, condition_filter, availability_filter, table, print_selected])
+    filters = "".join(f'<div class="filter-field">{component}</div>' for component in divs[:6])
+    table_and_print = "".join(divs[6:])
 
     item_cards = []
     for index, item in enumerate(listings):
@@ -1035,16 +1090,18 @@ def catalog_page(owner_username: str) -> str:
             if retailers else ""
         )
         meta = f'<p class="item-meta">{html.escape(details)}</p>' if details else ""
+        classification = " · ".join(filter(None, (item["category"], item["subcategory"])))
+        finish_detail = f'<p class="availability">Finish: {html.escape(item["finish"])}</p>' if item["finish"] else ""
         item_cards.append(
             f'<article class="item-card" id="catalog-item-{index}">'
             f'<div class="photo-area"><div class="item-photos" tabindex="0" aria-label="Photos for {html.escape(item["name"], quote=True)}">{pictures}</div>{gallery_controls}</div>'
-            f'<div class="card-content"><div class="card-topline"><span class="category-label">{html.escape(item["category"])}</span>'
+            f'<div class="card-content"><div class="card-topline"><span class="category-label">{html.escape(classification)}</span>'
             f'<span class="stock-label">{item["available_quantity"]} available</span></div>'
             f'<h3>{html.escape(item["name"])}</h3>'
             f'{meta}'
             f'<div class="price-row"><strong>${item["asking_price"]:.2f}</strong><span>{html.escape(item["condition_label"])}</span></div>'
             f'<p class="item-description">{html.escape(item["description"])}</p>'
-            f'<p class="availability">Status: {html.escape(item["availability_label"])}</p>{retail_section}'
+            f'<p class="availability">Status: {html.escape(item["availability_label"])}</p>{finish_detail}{retail_section}'
             f'<div class="contact-actions">{contacts[index] or "<span>Contact details not provided</span>"}</div></div></article>'
         )
     item_section = "".join(item_cards) or '<p class="empty-state">No items are currently available. Please check back soon.</p>'
@@ -1111,7 +1168,7 @@ def catalog_page(owner_username: str) -> str:
     .event p {{ font-size: .85rem; color: #4a6053; margin: .35rem 0; }}
     .event-label {{ color: #59715e; text-transform: uppercase; letter-spacing: .09em; font-size: .65rem; font-weight: 800; }}
     .event-empty {{ color: #617468; font-size: .9rem; }}
-    .filter-bar {{ display: grid; grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr)); gap: 1rem; padding: 1.2rem; background: white; border: 1px solid #e8e9e1; border-radius: 14px; margin-bottom: 1rem; }}
+    .filter-bar {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem; padding: 1.2rem; background: white; border: 1px solid #e8e9e1; border-radius: 14px; margin-bottom: 1rem; }}
     .filter-field {{ min-width: 0; }}
     .results {{ color: #65756d; font-size: .85rem; margin: 1.3rem 0 .8rem; }}
     .item-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 1.2rem; align-items: stretch; }}
@@ -2160,6 +2217,8 @@ def update_item(
             "manufacturer_part_number": existing["manufacturer_part_number"],
             "barcode": existing["barcode"],
             "category": existing["category"],
+            "subcategory": existing["subcategory"],
+            "finish": existing["finish"],
             "description": existing["description"],
             "condition": existing["condition"],
             "quantity": existing["quantity"],
@@ -2189,10 +2248,11 @@ def update_item(
             merged["sold_quantity"],
         )
         cat_id = category_id(connection, merged["category"], owner)
+        subcategory = validate_subcategory(connection, cat_id, merged["subcategory"])
         connection.execute(
             """
             UPDATE items SET
-                name = ?, brand = ?, model = ?, manufacturer_part_number = ?, barcode = ?, category_id = ?, description = ?,
+                name = ?, brand = ?, model = ?, manufacturer_part_number = ?, barcode = ?, category_id = ?, subcategory = ?, finish = ?, description = ?,
                 condition = ?, quantity = ?, reserved_quantity = ?, sold_quantity = ?,
                 availability = ?, asking_price_cents = ?, private_notes = ?, storage_location = ?,
                 is_published = ?, updated_at = ?
@@ -2205,6 +2265,8 @@ def update_item(
                 merged["manufacturer_part_number"],
                 merged["barcode"],
                 cat_id,
+                subcategory,
+                merged["finish"],
                 merged["description"],
                 merged["condition"],
                 merged["quantity"],
@@ -2252,6 +2314,33 @@ def create_category(
         except sqlite3.IntegrityError as exc:
             raise HTTPException(status_code=409, detail="Category already exists") from exc
     return {"name": category.name}
+
+
+@app.get("/api/admin/subcategories")
+def list_admin_subcategories(request: Request, username: Annotated[str, Depends(require_admin)]) -> list[dict]:
+    owner = workspace_owner(username, request)
+    with connect_db() as connection:
+        rows = connection.execute(
+            "SELECT categories.name AS category, subcategories.name AS name FROM subcategories "
+            "JOIN categories ON categories.id = subcategories.category_id "
+            "WHERE categories.owner_username = ? ORDER BY categories.name COLLATE NOCASE, subcategories.name COLLATE NOCASE",
+            (owner,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.post("/api/admin/subcategories", status_code=status.HTTP_201_CREATED)
+def create_subcategory(
+    subcategory: SubcategoryCreate, request: Request, username: Annotated[str, Depends(require_admin)]
+) -> dict:
+    owner = workspace_owner(username, request)
+    with connect_db() as connection:
+        parent_id = category_id(connection, subcategory.category, owner)
+        try:
+            connection.execute("INSERT INTO subcategories(category_id, name) VALUES (?, ?)", (parent_id, subcategory.name))
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail="Subcategory already exists in this category") from exc
+    return {"category": subcategory.category, "name": subcategory.name}
 
 
 @app.get("/api/admin/events")
