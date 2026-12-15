@@ -87,6 +87,15 @@ def discovery_view(listings: list[dict]) -> tuple[str, str]:
         const count = visible.booleans.filter(Boolean).length;
         document.getElementById("discover-count").textContent = `${count} ${count === 1 ? "find" : "finds"}`;
         document.getElementById("discover-empty").hidden = count !== 0;
+        window.dispatchEvent(new CustomEvent("catalog-filter-change", {detail: {
+            search_term: search.value_input.trim().slice(0, 200), result_count: count,
+            filters: {
+                view: "discovery", category: category.value === "all" ? "" : JSON.parse(category.value),
+                seller: owner.value === "all" ? "" : JSON.parse(owner.value),
+                condition: condition.value === "all" ? "" : JSON.parse(condition.value),
+                price: `${price.value[0]}–${price.value[1]}`
+            }
+        }}));
     """)
     search.js_on_change("value_input", callback)
     for widget in (category, owner, condition, price):
@@ -110,7 +119,7 @@ def discovery_view(listings: list[dict]) -> tuple[str, str]:
         )
         link = f"/catalog/{quote(item['owner'], safe='')}#item-{quote(item['id'], safe='')}"
         cards.append(
-            f'<article class="discover-card" id="discover-item-{index}">'
+            f'<article class="discover-card" id="discover-item-{index}" data-traffic-item="{html.escape(item["id"], quote=True)}" data-traffic-owner="{html.escape(item["owner"], quote=True)}">'
             f'<a class="discover-image" href="{html.escape(link, quote=True)}">{image}</a>'
             f'<div class="discover-content"><span class="category-label">{html.escape(item["category"])}</span>'
             f'<h3><a href="{html.escape(link, quote=True)}">{html.escape(item["name"])}</a></h3>'

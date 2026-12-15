@@ -2174,6 +2174,99 @@ def test_visual_discovery_handles_empty_and_free_inventory(client, admin_headers
     assert "Free light" in page.text and "$0.00" in page.text
 
 
+def test_catalog_traffic_is_private_scoped_and_expires(client, admin_headers, monkeypatch):
+    from app import analytics
+
+    seller_password = "seller password for testing 2026"
+    monkeypatch.setenv("INVENTORY_USERS", json.dumps({
+        "owner": hash_password("correct horse battery staple 2026"),
+        "seller": hash_password(seller_password),
+    }))
+    seller_headers = {"Authorization": "Basic " + base64.b64encode(f"seller:{seller_password}".encode()).decode()}
+    assert client.post("/api/admin/categories", headers=seller_headers, json={"name": "Lighting"}).status_code == 201
+    own = create_item(client, admin_headers, name="Owner lamp")
+    seller = create_item(client, seller_headers, name="Seller lamp")
+    draft = create_item(client, seller_headers, name="Secret draft", is_published=False)
+    with TestClient(app, client=("203.0.113.7", 1234)) as visitor:
+        headers = {"origin": "http://testserver", "x-forwarded-for": "198.51.100.55"}
+        page = {"owner": "owner", "event_type": "page_view", "referrer": "https://ads.example/path?secret=hidden", "campaign_source": "flyer"}
+        assert visitor.post("/api/public/traffic", json=page, headers=headers).status_code == 204
+        assert visitor.post("/api/public/traffic", json=page, headers={"origin": "https://evil.example"}).status_code == 403
+        assert visitor.post("/api/public/traffic", json={"owner": "owner", "event_type": "item_view", "item_id": seller["id"]}).status_code == 404
+        assert visitor.post("/api/public/traffic", json={"owner": "seller", "event_type": "item_view", "item_id": draft["id"]}).status_code == 404
+        assert visitor.post("/api/public/traffic", json={"owner": "seller", "event_type": "item_view", "item_id": seller["id"]}).status_code == 204
+        assert visitor.post("/api/public/traffic", json={"owner": "owner", "event_type": "item_view", "item_id": own["id"]}).status_code == 204
+        for term, count in (("drill", 0), ("drill", 2), ("lamp", 1)):
+            assert visitor.post("/api/public/traffic", json={
+                "owner": "owner", "event_type": "search", "search_term": term,
+                "filters": {"view": "list", "category": "Tools"}, "result_count": count,
+            }).status_code == 204
+        assert visitor.post("/api/public/traffic", json={
+            "owner": "owner", "event_type": "search", "search_term": "x" * 201,
+        }).status_code == 422
+
+    assert client.get("/api/admin/traffic").status_code == 401
+    response = client.get("/api/admin/traffic", headers=admin_headers)
+    assert response.headers["cache-control"] == "no-store"
+    report = response.json()
+    assert report["counts"]["page_view"] == 1 and report["counts"]["item_view"] == 1
+    assert report["searches"] == [
+        {"search_term": "drill", "count": 2, "no_results": 1},
+        {"search_term": "lamp", "count": 1, "no_results": 0},
+    ]
+    assert report["items"][0]["name"] == "Owner lamp"
+    assert report["recent"][0]["client_ip"] == "203.0.113.7"
+    assert report["recent"][0]["source_host"] == "ads.example"
+    assert "secret=hidden" not in response.text and "198.51.100.55" not in response.text
+    assert report["filters"][0]["filters"]["category"] == "Tools"
+    assert report["daily"][0]["page_views"] == 1 and report["daily"][0]["searches"] == 3
+    seller_report = client.get("/api/admin/traffic", headers=seller_headers).json()
+    assert seller_report["items"][0]["name"] == "Seller lamp"
+    assert seller_report["searches"] == [] and seller_report["recent"] == []
+    assert client.get("/api/admin/traffic", headers={**admin_headers, "X-Inventory-Owner": "seller"}).status_code == 404
+    assert "203.0.113.7" not in client.get("/").text
+
+    with database.connect_db() as connection:
+        connection.execute("UPDATE catalog_traffic SET occurred_at = ?", (int(analytics.time.time()) - analytics.RETENTION_SECONDS - 1,))
+        connection.execute(
+            "INSERT INTO catalog_traffic(owner_username, occurred_at, event_type) VALUES (?, ?, ?)",
+            ("owner", int(analytics.time.time()) - analytics.RETENTION_SECONDS + 60, "page_view"),
+        )
+    analytics.purge_traffic()
+    assert client.get("/api/admin/traffic", headers=admin_headers).json()["counts"] == {"page_view": 1}
+    with database.connect_db() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM catalog_traffic").fetchone()[0] == 1
+
+
+def test_workspace_backup_excludes_catalog_traffic(client, admin_headers):
+    assert client.post("/api/public/traffic", json={"owner": "owner", "event_type": "page_view"}).status_code == 204
+    backup = client.get("/api/admin/backups/download", headers=admin_headers)
+    assert backup.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(backup.content)) as archive:
+        snapshot = sqlite3.connect(":memory:")
+        try:
+            snapshot.deserialize(archive.read("inventory.sqlite3"))
+            assert snapshot.execute("SELECT COUNT(*) FROM catalog_traffic").fetchone()[0] == 0
+        finally:
+            snapshot.close()
+
+
+def test_catalog_traffic_limits_repeated_events_per_ip(client):
+    from app import analytics
+
+    with database.connect_db() as connection:
+        connection.executemany(
+            "INSERT INTO catalog_traffic(owner_username, occurred_at, event_type, client_ip) VALUES (?, ?, ?, ?)",
+            [("owner", int(analytics.time.time()), "page_view", "203.0.113.8")] * 240,
+        )
+    with TestClient(app, client=("203.0.113.8", 1234)) as visitor:
+        response = visitor.post("/api/public/traffic", json={"owner": "owner", "event_type": "page_view"})
+        assert response.status_code == 429
+    with TestClient(app, client=("203.0.113.9", 1234)) as visitor:
+        response = visitor.post("/api/public/traffic", json={"owner": "owner", "event_type": "page_view"})
+        assert response.status_code == 204
+
+
 def test_catalog_cards_show_only_selected_public_photos_and_escape_content(client, admin_headers):
     item = create_item(client, admin_headers, name="<Lamp>", description="<special>")
     image = io.BytesIO()

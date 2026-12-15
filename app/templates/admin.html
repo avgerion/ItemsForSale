@@ -260,6 +260,7 @@
         <div class="nav-label">Workspace</div>
         <nav class="nav-list" aria-label="Admin sections">
           <button class="nav-button" data-view="overview" aria-current="page"><span class="nav-icon">⌂</span>Overview</button>
+          <button class="nav-button" data-view="traffic"><span class="nav-icon">◷</span>Traffic insights</button>
           <button class="nav-button" data-view="intake"><span class="nav-icon">＋</span>Assisted intake</button>
           <button class="nav-button" data-view="inventory"><span class="nav-icon">▤</span>Inventory <span class="badge" id="nav-inventory-count">0</span></button>
           <button class="nav-button" data-view="labels"><span class="nav-icon">▦</span>Print labels</button>
@@ -297,6 +298,29 @@
               <div class="panel-body" id="next-event"><div class="empty">No sale dates added yet.</div></div>
             </section>
           </div>
+        </section>
+
+        <section class="section" id="view-traffic">
+          <div class="page-heading"><div><p class="eyebrow">Public catalog</p><h1>Traffic insights</h1><p class="subheading">Activity for the selected workspace over the last 90 days.</p></div><button class="button" type="button" id="traffic-refresh">Refresh</button></div>
+          <p class="helper">Counts are browser events, not unique people or completed sales. They may include you, repeat visits, bots, or miss blocked scripts. An item view means its card entered the screen; a contact click does not confirm a message was sent. Location is not collected.</p>
+          <p class="selection-hint" id="traffic-status" role="status">Open this page to load traffic.</p>
+          <div class="metrics">
+            <article class="metric"><span class="metric-label">Catalog page views</span><strong class="metric-value" id="traffic-page-views">—</strong><span class="metric-foot">Visits to this seller's catalog</span></article>
+            <article class="metric"><span class="metric-label">Item card views</span><strong class="metric-value" id="traffic-item-views">—</strong><span class="metric-foot">Includes shared discovery</span></article>
+            <article class="metric"><span class="metric-label">Searches</span><strong class="metric-value" id="traffic-searches">—</strong><span class="metric-foot">After typing stops</span></article>
+            <article class="metric"><span class="metric-label">Contact clicks</span><strong class="metric-value" id="traffic-contacts">—</strong><span class="metric-foot">Text or email links opened</span></article>
+          </div>
+          <p class="selection-hint">The shared root catalog's page views, searches and filters belong to the default workspace. Item views belong to the item's seller.</p>
+          <section class="panel" style="margin-bottom:18px"><div class="panel-head"><div><h2 class="panel-title">Activity by day</h2><p class="panel-description">UTC dates; compare activity before and after sharing your catalog</p></div></div><div class="table-wrap"><table><thead><tr><th>Day (UTC)</th><th>Page views</th><th>Item views</th><th>Searches</th><th>Contact clicks</th></tr></thead><tbody id="traffic-daily"></tbody></table></div></section>
+          <div class="content-grid">
+            <section class="panel"><div class="panel-head"><div><h2 class="panel-title">Most viewed items</h2><p class="panel-description">Item card views and contact clicks</p></div></div><div class="panel-body" id="traffic-items"></div></section>
+            <section class="panel"><div class="panel-head"><div><h2 class="panel-title">Popular searches</h2><p class="panel-description">Sorted by count; includes searches with no results</p></div></div><div class="panel-body" id="traffic-terms"></div></section>
+          </div>
+          <div class="content-grid" style="margin-top:18px">
+            <section class="panel"><div class="panel-head"><div><h2 class="panel-title">Traffic sources</h2><p class="panel-description">Referring host and optional utm_source</p></div></div><div class="panel-body" id="traffic-sources"></div></section>
+            <section class="panel"><div class="panel-head"><div><h2 class="panel-title">Recent searches and filters</h2><p class="panel-description">Most recent 50 interactions</p></div></div><div class="panel-body" id="traffic-filters"></div></section>
+          </div>
+          <section class="panel" style="margin-top:18px"><div class="panel-head"><div><h2 class="panel-title">Recent catalog visits</h2><p class="panel-description">Most recent 50 page views; IP addresses are not precise locations</p></div></div><div class="table-wrap"><table><thead><tr><th>Time</th><th>IP address</th><th>Referring host</th><th>Ad source</th></tr></thead><tbody id="traffic-visits"></tbody></table></div></section>
         </section>
 
         <section class="section" id="view-intake">
@@ -708,6 +732,71 @@
         else button.removeAttribute("aria-current");
       });
       window.scrollTo({ top: 0, behavior: "smooth" });
+      if (name === "traffic") loadTraffic();
+    }
+
+    let trafficRequest = 0;
+    async function loadTraffic() {
+      const requestId = ++trafficRequest;
+      const workspace = ui.workspace;
+      ["traffic-items", "traffic-terms", "traffic-sources", "traffic-filters", "traffic-visits", "traffic-daily"].forEach((id) => $(id).replaceChildren());
+      ["traffic-page-views", "traffic-item-views", "traffic-searches", "traffic-contacts"].forEach((id) => $(id).textContent = "—");
+      $("traffic-status").textContent = "Loading traffic…";
+      try {
+        const report = await api("/api/admin/traffic");
+        if (requestId !== trafficRequest || workspace !== ui.workspace) return;
+        $("traffic-page-views").textContent = report.counts.page_view || 0;
+        $("traffic-item-views").textContent = report.counts.item_view || 0;
+        $("traffic-searches").textContent = report.counts.search || 0;
+        $("traffic-contacts").textContent = report.counts.contact_click || 0;
+        const renderList = (id, entries, describe) => {
+          const target = $(id);
+          if (!entries.length) { target.textContent = "No activity yet."; return; }
+          entries.forEach((entry) => {
+            const row = document.createElement("div");
+            row.className = "category-card";
+            row.textContent = describe(entry);
+            row.style.overflowWrap = "anywhere";
+            target.appendChild(row);
+          });
+        };
+        renderList("traffic-items", report.items, (item) => `${item.name} — ${item.views} views, ${item.contact_clicks} contact clicks`);
+        renderList("traffic-terms", report.searches, (search) => `${search.search_term} — ${search.count} searches, ${search.no_results} with no results`);
+        renderList("traffic-sources", report.sources, (source) => `${source.source_host || "Direct / unknown"}${source.campaign_source ? ` · ${source.campaign_source}` : ""} — ${source.count} views`);
+        renderList("traffic-filters", report.filters, (entry) => {
+          const details = Object.entries(entry.filters).filter(([, value]) => value).map(([key, value]) => `${key}: ${value}`).join(", ");
+          return `${new Date(entry.occurred_at * 1000).toLocaleString()} — ${entry.search_term || "Filter change"}${details ? ` (${details})` : ""} — ${entry.result_count ?? "?"} results`;
+        });
+        const daily = $("traffic-daily");
+        if (!report.daily.length) {
+          const row = daily.insertRow();
+          const cell = row.insertCell();
+          cell.colSpan = 5;
+          cell.textContent = "No activity yet.";
+        } else report.daily.forEach((day) => {
+          const row = daily.insertRow();
+          [day.day, day.page_views, day.item_views, day.searches, day.contact_clicks].forEach((value) => {
+            row.insertCell().textContent = value;
+          });
+        });
+        const visits = $("traffic-visits");
+        if (!report.recent.length) {
+          const row = visits.insertRow();
+          const cell = row.insertCell();
+          cell.colSpan = 4;
+          cell.textContent = "No visits yet.";
+        } else report.recent.forEach((visit) => {
+          const row = visits.insertRow();
+          [new Date(visit.occurred_at * 1000).toLocaleString(), visit.client_ip || "Unavailable", visit.source_host || "Direct / unknown", visit.campaign_source || "—"].forEach((value) => {
+            row.insertCell().textContent = value;
+          });
+        });
+        $("traffic-status").textContent = "Showing the last 90 days; individual records expire automatically.";
+      } catch (error) {
+        if (requestId !== trafficRequest || workspace !== ui.workspace) return;
+        $("traffic-status").textContent = `Could not load traffic: ${error.message}`;
+        notify(`Could not load traffic: ${error.message}`, true);
+      }
     }
 
     function makeCell(value, className = "") {
@@ -1732,6 +1821,7 @@
         $("photo-item-name").textContent = "Select an item to manage photos";
         $("photo-gallery").replaceChildren();
         ui.workspace = select.value;
+        if ($("view-traffic").classList.contains("active")) loadTraffic();
         window.localStorage.setItem("items-for-sale-workspace", ui.workspace);
         updateWorkspaceLinks();
         resetItemForm();
@@ -1942,6 +2032,7 @@
     document.querySelectorAll(".nav-button").forEach((button) => button.addEventListener("click", () => showView(button.dataset.view)));
     document.querySelectorAll("[data-go]").forEach((button) => button.addEventListener("click", () => showView(button.dataset.go)));
     $("new-item-button").addEventListener("click", () => { resetItemForm(); $("item-editor-panel").scrollIntoView({ behavior: "smooth", block: "start" }); $("name").focus({ preventScroll: true }); });
+    $("traffic-refresh").addEventListener("click", loadTraffic);
     $("cancel-edit").addEventListener("click", resetItemForm);
     $("reset").addEventListener("click", resetItemForm);
     $("save-server-backup").addEventListener("click", async () => {

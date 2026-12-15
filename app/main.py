@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import html
 import hmac
@@ -15,7 +16,7 @@ import subprocess
 import tempfile
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
@@ -45,6 +46,7 @@ import zxingcpp
 
 from .backups import configured_backup_directory, create_inventory_backup, save_server_backup
 from .accounts import router as accounts_router
+from .analytics import TrafficEvent, purge_traffic, record_traffic, traffic_report
 from .catalog_explore import discovery_view
 from .database import DEFAULT_OWNER, INTAKE_UPLOAD_DIR, UPLOAD_DIR, connect_db, create_item_label, initialize_database, purge_expired_intakes
 from .esl import router as esl_router
@@ -692,7 +694,23 @@ def catalog_contact(owner_username: str) -> dict | None:
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     initialize_database()
-    yield
+    purge_traffic()
+
+    async def expire_traffic() -> None:
+        while True:
+            await asyncio.sleep(3600)
+            try:
+                await asyncio.to_thread(purge_traffic)
+            except sqlite3.Error:
+                logger.exception("Could not remove expired catalog traffic")
+
+    cleanup = asyncio.create_task(expire_traffic())
+    try:
+        yield
+    finally:
+        cleanup.cancel()
+        with suppress(asyncio.CancelledError):
+            await cleanup
 
 
 app = FastAPI(
@@ -803,6 +821,24 @@ def validate_public_owner(owner_username: str) -> str:
     if owner_username != DEFAULT_OWNER and owner_username not in configured_users():
         raise HTTPException(status_code=404, detail="Catalog not found")
     return owner_username
+
+
+@app.post("/api/public/traffic", status_code=204)
+def collect_catalog_traffic(event: TrafficEvent, request: Request) -> Response:
+    if request.headers.get("sec-fetch-site") == "cross-site" or (
+        request.headers.get("origin") and not is_same_origin_request(request)
+    ):
+        raise HTTPException(status_code=403, detail="A same-origin request is required")
+    validate_public_owner(event.owner)
+    record_traffic(event, request)
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/admin/traffic")
+def catalog_traffic_report(request: Request, response: Response, username: Annotated[str, Depends(require_admin)]) -> dict:
+    owner = workspace_owner(username, request)
+    response.headers["Cache-Control"] = "no-store"
+    return traffic_report(owner)
 
 
 @app.get("/api/public/items")
@@ -947,13 +983,13 @@ def render_catalog_page(owner_username: str, *, discover_all: bool) -> str:
             encoded_message = quote(message)
             phone = quote(re.sub(r"[ ().-]", "", first_contact["contact_phone"]), safe="+")
             links.append(f'<a class="contact-link" href="sms:{phone}?body={encoded_message}">Text seller</a>')
-            table_links.append(f'<a href="sms:{phone}?body={encoded_message}">Text</a>')
+            table_links.append(f'<a data-traffic-contact="{html.escape(item["id"], quote=True)}" href="sms:{phone}?body={encoded_message}">Text</a>')
         if first_contact and first_contact["contact_email"]:
             subject = quote(f"Question about {item['name']}")
             body = quote(message)
             email = quote(first_contact["contact_email"], safe="@.+-_")
             links.append(f'<a class="contact-link contact-secondary" href="mailto:{email}?subject={subject}&amp;body={body}">Email seller</a>')
-            table_links.append(f'<a href="mailto:{email}?subject={subject}&amp;body={body}">Email</a>')
+            table_links.append(f'<a data-traffic-contact="{html.escape(item["id"], quote=True)}" href="mailto:{email}?subject={subject}&amp;body={body}">Email</a>')
         contacts.append("".join(links))
         table_contacts.append(" · ".join(table_links) or "—")
 
@@ -1038,6 +1074,16 @@ def render_catalog_page(owner_username: str, *, discover_all: bool) -> str:
             const count = filter.booleans.filter(Boolean).length;
             document.getElementById("results-count").textContent = `${count} ${count === 1 ? "item" : "items"}`;
             document.getElementById("no-results").hidden = count !== 0 || rows.name.length === 0;
+            window.dispatchEvent(new CustomEvent("catalog-filter-change", {detail: {
+                search_term: search.value_input.trim().slice(0, 200),
+                result_count: count,
+                filters: {
+                    view: "list", category: selectedCategory === "All categories" ? "" : selectedCategory,
+                    subcategory: selectedSubcategory ? selectedSubcategory[1] : "",
+                    finish: selectedFinish, condition: selectedCondition === "All conditions" ? "" : selectedCondition,
+                    availability: selectedAvailability === "All statuses" ? "" : selectedAvailability
+                }
+            }}));
         """,
     )
     search.js_on_change("value_input", callback)
@@ -1104,7 +1150,7 @@ def render_catalog_page(owner_username: str, *, discover_all: bool) -> str:
         classification = " · ".join(filter(None, (item["category"], item["subcategory"])))
         finish_detail = f'<p class="availability">Finish: {html.escape(item["finish"])}</p>' if item["finish"] else ""
         item_cards.append(
-            f'<article class="item-card" id="catalog-item-{index}"><span id="item-{html.escape(item["id"], quote=True)}"></span>'
+            f'<article class="item-card" id="catalog-item-{index}" data-traffic-item="{html.escape(item["id"], quote=True)}" data-traffic-owner="{html.escape(owner_username, quote=True)}"><span id="item-{html.escape(item["id"], quote=True)}"></span>'
             f'<div class="photo-area"><div class="item-photos" tabindex="0" aria-label="Photos for {html.escape(item["name"], quote=True)}">{pictures}</div>{gallery_controls}</div>'
             f'<div class="card-content"><div class="card-topline"><span class="category-label">{html.escape(classification)}</span>'
             f'<span class="stock-label">{item["available_quantity"]} available</span></div>'
@@ -1281,12 +1327,55 @@ def render_catalog_page(owner_username: str, *, discover_all: bool) -> str:
     </div>
     <section id="panel-discover" role="tabpanel" aria-labelledby="tab-discover" hidden>{discovery_content}</section>
   </main>
-  <footer><div class="wrap">Local finds, thoughtfully listed. Availability and prices may change.</div></footer>
+  <footer><div class="wrap">Local finds, thoughtfully listed. Availability and prices may change.
+    This site records visits, item views, searches, filters, contact clicks, IP addresses, referring sites, and ad-source labels for 90 days. Location is not collected.</div></footer>
   {script}
   {discovery_script}
-  <script>
+  <script id="catalog-traffic" data-owner="{html.escape(owner_username, quote=True)}">
+    const trafficOwner = document.getElementById("catalog-traffic").dataset.owner;
+    function recordTraffic(event) {{
+      fetch("/api/public/traffic", {{
+        method: "POST", headers: {{"Content-Type": "application/json"}},
+        credentials: "omit", keepalive: true, body: JSON.stringify(event)
+      }}).then((response) => {{
+        if (!response.ok) console.warn("Catalog traffic could not be recorded:", response.status);
+      }}).catch((error) => console.warn("Catalog traffic could not be recorded:", error));
+    }}
+    const campaignSource = new URLSearchParams(location.search).get("utm_source") || "";
+    recordTraffic({{owner: trafficOwner, event_type: "page_view", referrer: document.referrer.slice(0, 2048), campaign_source: campaignSource.slice(0, 120)}});
+    let trafficFilterTimer;
+    window.addEventListener("catalog-filter-change", (event) => {{
+      clearTimeout(trafficFilterTimer);
+      const details = event.detail;
+      trafficFilterTimer = setTimeout(() => recordTraffic({{
+        owner: trafficOwner, event_type: details.search_term ? "search" : "filter",
+        search_term: details.search_term, filters: details.filters, result_count: details.result_count
+      }}), 1000);
+    }});
+    if ("IntersectionObserver" in window) {{
+      const seenItems = new Set();
+      const itemObserver = new IntersectionObserver((entries) => {{
+        for (const entry of entries) {{
+          if (!entry.isIntersecting || document.visibilityState !== "visible") continue;
+          const card = entry.target;
+          const key = `${{card.dataset.trafficOwner}}:${{card.dataset.trafficItem}}`;
+          if (!seenItems.has(key)) {{
+            seenItems.add(key);
+            recordTraffic({{owner: card.dataset.trafficOwner, event_type: "item_view", item_id: card.dataset.trafficItem}});
+          }}
+          itemObserver.unobserve(card);
+        }}
+      }}, {{threshold: 0.1}});
+      document.querySelectorAll("[data-traffic-item]").forEach((card) => itemObserver.observe(card));
+      document.addEventListener("visibilitychange", () => {{
+        if (document.visibilityState === "visible")
+          document.querySelectorAll("[data-traffic-item]").forEach((card) => itemObserver.observe(card));
+      }});
+    }} else console.warn("Item views cannot be recorded in this browser.");
     const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
     function activateTab(tab) {{
+      if (tab.getAttribute("aria-selected") !== "true")
+        recordTraffic({{owner: trafficOwner, event_type: "tab_view", filters: {{view: tab.id === "tab-list" ? "list" : "discovery"}}}});
       tabs.forEach((current) => {{
         const active = current === tab;
         current.setAttribute("aria-selected", String(active));
@@ -1310,6 +1399,12 @@ def render_catalog_page(owner_username: str, *, discover_all: bool) -> str:
       link.addEventListener("click", () => activateTab(tabs[0]));
     }});
     document.addEventListener("click", (event) => {{
+      const contact = event.target.closest(".item-card .contact-link, [data-traffic-contact]");
+      if (contact) {{
+        const card = contact.closest("[data-traffic-item]");
+        recordTraffic({{owner: card ? card.dataset.trafficOwner : trafficOwner, event_type: "contact_click",
+          item_id: card ? card.dataset.trafficItem : contact.dataset.trafficContact}});
+      }}
       const itemLink = event.target.closest("#panel-discover a[href]");
       if (itemLink && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey &&
           new URL(itemLink.href).pathname === window.location.pathname) {{

@@ -124,6 +124,23 @@ CREATE TABLE IF NOT EXISTS security_events (
 );
 CREATE INDEX IF NOT EXISTS idx_security_events_time ON security_events(occurred_at);
 
+CREATE TABLE IF NOT EXISTS catalog_traffic (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_username TEXT NOT NULL,
+    occurred_at INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    client_ip TEXT,
+    item_id TEXT,
+    search_term TEXT NOT NULL DEFAULT '',
+    filters_json TEXT NOT NULL DEFAULT '{}',
+    result_count INTEGER,
+    source_host TEXT NOT NULL DEFAULT '',
+    campaign_source TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_catalog_traffic_owner_time ON catalog_traffic(owner_username, occurred_at);
+CREATE INDEX IF NOT EXISTS idx_catalog_traffic_time ON catalog_traffic(occurred_at);
+CREATE INDEX IF NOT EXISTS idx_catalog_traffic_ip_time ON catalog_traffic(client_ip, occurred_at);
+
 CREATE TABLE IF NOT EXISTS user_accounts (
     username TEXT PRIMARY KEY COLLATE NOCASE,
     password_hash TEXT NOT NULL,

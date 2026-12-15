@@ -101,6 +101,7 @@ def _scope_snapshot(connection: sqlite3.Connection, owner_username: str) -> None
     with connection:
         connection.execute("DELETE FROM admin_sessions")
         connection.execute("DELETE FROM security_events")
+        connection.execute("DELETE FROM catalog_traffic")
         connection.execute("DELETE FROM esl_devices")
         connection.execute("DELETE FROM account_invitations")
         connection.execute("DELETE FROM user_accounts")
