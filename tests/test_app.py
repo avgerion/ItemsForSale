@@ -2112,6 +2112,68 @@ def test_public_catalog_returns_only_published_available_inventory(client, admin
     assert "brand" in listing
 
 
+def test_visual_discovery_includes_only_public_items_from_each_seller(client, admin_headers, monkeypatch):
+    seller_password = "seller password for testing 2026"
+    monkeypatch.setenv("INVENTORY_USERS", json.dumps({
+        "owner": hash_password("correct horse battery staple 2026"),
+        "seller": hash_password(seller_password),
+    }))
+    seller_headers = {"Authorization": "Basic " + base64.b64encode(f"seller:{seller_password}".encode()).decode()}
+    assert client.post("/api/admin/categories", headers=seller_headers, json={"name": "Lighting"}).status_code == 201
+    own = create_item(client, admin_headers, name="Owner light")
+    seller = create_item(client, seller_headers, name="Seller light", private_notes="Secret seller note")
+    create_item(client, seller_headers, name="Seller draft", is_published=False)
+    create_item(client, seller_headers, name="Seller sold", availability="sold", sold_quantity=1, quantity=1)
+    with database.connect_db() as connection:
+        connection.execute(
+            "INSERT INTO user_accounts(username, password_hash, created_at) VALUES (?, ?, ?)",
+            ("registered", hash_password("registered test password"), 1),
+        )
+        connection.execute(
+            "INSERT INTO item_price_evidence(id, item_id, evidence_type, title, source_name, amount_cents, retrieved_at) "
+            "VALUES (?, ?, 'retail_reference', ?, ?, ?, ?)",
+            (str(uuid.uuid4()), seller["id"], "Private evidence title", "Private source", 10000, "2026-01-01"),
+        )
+    registered_headers = {
+        "Authorization": "Basic " + base64.b64encode(b"registered:registered test password").decode()
+    }
+    assert client.post("/api/admin/categories", headers=registered_headers, json={"name": "Tools"}).status_code == 201
+    create_item(client, registered_headers, name="Registered drill", category="Tools")
+    image = io.BytesIO()
+    Image.new("RGB", (5, 5), "blue").save(image, format="PNG")
+    photo_ids = []
+    for kind, public in (("product", "true"), ("package", "false")):
+        photo = client.post(
+            f"/api/admin/items/{seller['id']}/photos", headers=seller_headers,
+            data={"kind": kind, "is_public": public}, files={"file": ("photo.png", image.getvalue(), "image/png")},
+        )
+        assert photo.status_code == 201
+        photo_ids.append(photo.json()["id"])
+
+    page = client.get("/").text
+    assert 'id="tab-discover"' in page and "Seller light" in page and "Owner light" in page and "Registered drill" in page
+    assert f"/catalog/seller#item-{seller['id']}" in page
+    assert f"/catalog/owner#item-{own['id']}" in page
+    assert "Seller draft" not in page and "Seller sold" not in page
+    assert "Secret seller note" not in page and "Garage / shelf B" not in page
+    assert "Private evidence title" not in page and "Private source" not in page
+    assert f"/media/{photo_ids[0]}?owner=seller" in page and photo_ids[1] not in page
+    assert "Savings comparisons aren't available" in page
+    seller_page = client.get("/catalog/seller").text
+    assert "Seller light" in seller_page and "Owner light" not in seller_page
+    assert [item["name"] for item in client.get("/api/public/items").json()] == ["Owner light"]
+
+
+def test_visual_discovery_handles_empty_and_free_inventory(client, admin_headers):
+    empty_page = client.get("/")
+    assert empty_page.status_code == 200
+    assert "0 finds" in empty_page.text
+    create_item(client, admin_headers, name="Free light", asking_price=0)
+    page = client.get("/")
+    assert page.status_code == 200
+    assert "Free light" in page.text and "$0.00" in page.text
+
+
 def test_catalog_cards_show_only_selected_public_photos_and_escape_content(client, admin_headers):
     item = create_item(client, admin_headers, name="<Lamp>", description="<special>")
     image = io.BytesIO()

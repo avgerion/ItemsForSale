@@ -45,6 +45,7 @@ import zxingcpp
 
 from .backups import configured_backup_directory, create_inventory_backup, save_server_backup
 from .accounts import router as accounts_router
+from .catalog_explore import discovery_view
 from .database import DEFAULT_OWNER, INTAKE_UPLOAD_DIR, UPLOAD_DIR, connect_db, create_item_label, initialize_database, purge_expired_intakes
 from .esl import router as esl_router
 from .images import read_valid_image
@@ -895,13 +896,23 @@ def private_photo(
 
 @app.get("/", response_class=HTMLResponse)
 def default_catalog_page() -> str:
-    return catalog_page(DEFAULT_OWNER)
+    return render_catalog_page(DEFAULT_OWNER, discover_all=True)
 
 
 @app.get("/catalog/{owner_username:path}", response_class=HTMLResponse)
 def catalog_page(owner_username: str) -> str:
+    return render_catalog_page(owner_username, discover_all=False)
+
+
+def render_catalog_page(owner_username: str, *, discover_all: bool) -> str:
     owner_username = validate_public_owner(owner_username)
     listings = public_items(owner_username)
+    discovery_listings = [
+        {**item, "owner": owner}
+        for owner in (sorted(set(configured_users()) | {DEFAULT_OWNER}, key=str.casefold) if discover_all else [owner_username])
+        for item in (listings if owner == owner_username else public_items(owner))
+    ]
+    discovery_script, discovery_content = discovery_view(discovery_listings)
     events = public_events(owner_username)
     categories = ["All categories", *sorted({item["category"] for item in listings}, key=str.casefold)]
     names = [item["name"] for item in listings]
@@ -1093,7 +1104,7 @@ def catalog_page(owner_username: str) -> str:
         classification = " · ".join(filter(None, (item["category"], item["subcategory"])))
         finish_detail = f'<p class="availability">Finish: {html.escape(item["finish"])}</p>' if item["finish"] else ""
         item_cards.append(
-            f'<article class="item-card" id="catalog-item-{index}">'
+            f'<article class="item-card" id="catalog-item-{index}"><span id="item-{html.escape(item["id"], quote=True)}"></span>'
             f'<div class="photo-area"><div class="item-photos" tabindex="0" aria-label="Photos for {html.escape(item["name"], quote=True)}">{pictures}</div>{gallery_controls}</div>'
             f'<div class="card-content"><div class="card-topline"><span class="category-label">{html.escape(classification)}</span>'
             f'<span class="stock-label">{item["available_quantity"]} available</span></div>'
@@ -1203,11 +1214,44 @@ def catalog_page(owner_username: str) -> str:
     .owner-tools {{ margin-top: 3rem; padding: 1rem; background: #fff; border: 1px solid #e8e9e1; border-radius: 12px; }}
     .owner-tools summary {{ min-height: 44px; cursor: pointer; font-weight: 700; color: #53665a; }}
     .table-scroll {{ max-width: 100%; overflow-x: auto; }}
+    .catalog-tabs {{ display: flex; gap: .5rem; border-bottom: 1px solid #dfe7dd; margin-top: 2rem; }}
+    .catalog-tabs button {{ min-height: 48px; padding: .8rem 1.2rem; border: 0; border-bottom: 3px solid transparent; background: transparent; color: #64796b; font-weight: 750; }}
+    .catalog-tabs button[aria-selected="true"] {{ color: #1d513b; border-bottom-color: #b77736; }}
+    .discovery-intro {{ display: flex; align-items: end; justify-content: space-between; gap: 1rem; padding: 2.5rem 0 1.5rem; }}
+    .discovery-intro .eyebrow, .chart-panel .eyebrow {{ color: #8d6a41; }}
+    .discovery-intro h2 {{ font: 400 clamp(2rem, 5vw, 3.4rem)/1 Georgia, serif; letter-spacing: -.04em; margin: .55rem 0; }}
+    .discovery-intro p {{ color: #65756d; max-width: 60ch; line-height: 1.6; margin-bottom: 0; }}
+    .discovery-stat {{ flex: 0 0 auto; display: grid; color: #627568; font-size: .8rem; }}
+    .discovery-stat strong {{ font: 400 2.5rem Georgia, serif; color: #22563e; }}
+    .discover-filters {{ grid-template-columns: repeat(4, minmax(0, 1fr)); }}
+    .discover-filters .filter-field:last-child {{ grid-column: 1 / -1; }}
+    .chart-panel {{ padding: clamp(1rem, 3vw, 2rem); background: white; border: 1px solid #e8e9e1; border-radius: 16px; overflow: hidden; }}
+    .chart-heading {{ display: flex; justify-content: space-between; align-items: end; gap: 1rem; }}
+    .chart-heading h3, .discover-results h3 {{ font: 400 1.6rem Georgia, serif; margin: .4rem 0; }}
+    .chart-heading p, .savings-note {{ color: #728278; font-size: .8rem; line-height: 1.5; }}
+    .savings-note {{ border-top: 1px solid #edf0e9; padding-top: .8rem; margin-bottom: 0; }}
+    .discover-results {{ display: flex; justify-content: space-between; align-items: baseline; margin: 2rem 0 1rem; }}
+    .discover-results p {{ color: #687b6e; font-size: .85rem; }}
+    .discover-grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); gap: 1rem; }}
+    .discover-card {{ min-width: 0; overflow: hidden; background: white; border: 2px solid transparent; border-radius: 14px; box-shadow: 0 8px 26px #263e300d; overflow-wrap: anywhere; }}
+    .discover-card.is-selected {{ border-color: #bc813c; box-shadow: 0 0 0 4px #dca76535; }}
+    .discover-image {{ display: block; background: #e9eee7; aspect-ratio: 4 / 3; }}
+    .discover-image img {{ width: 100%; height: 100%; object-fit: contain; }}
+    .discover-placeholder {{ display: grid; height: 100%; place-items: center; color: #9bab9d; font-size: 3rem; }}
+    .discover-content {{ padding: 1rem; }}
+    .discover-content h3 {{ font: 400 1.25rem/1.2 Georgia, serif; margin: .6rem 0; }}
+    .discover-content h3 a {{ text-decoration: none; }}
+    .discover-content p, .discover-bottom span {{ color: #78877d; font-size: .8rem; }}
+    .discover-bottom {{ display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .5rem; margin: 1rem 0; }}
+    .discover-bottom strong {{ font-size: 1.25rem; color: #22563e; }}
+    .discover-link {{ display: inline-flex; min-height: 44px; align-items: center; color: #285d43; font-size: .8rem; font-weight: 700; }}
     footer {{ border-top: 1px solid #e3e7df; padding: 1.5rem 0; color: #78867d; font-size: .8rem; }}
     @media (max-width: 750px) {{
       .filter-bar {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
       .filter-field:first-child {{ grid-column: 1 / -1; }}
       .hero {{ align-items: start; }} .hero-count {{ display: none; }}
+      .discover-filters {{ grid-template-columns: repeat(2, minmax(0, 1fr)); }}
+      .discovery-stat {{ display: none; }} .chart-heading {{ display: block; }}
     }}
     @media (max-width: 450px) {{ .wrap {{ width: calc(100% - 28px); }} .nav-links {{ gap: .7rem; font-size: .75rem; }} .filter-bar {{ gap: .7rem; }} }}
   </style>
@@ -1221,6 +1265,11 @@ def catalog_page(owner_username: str) -> str:
       <div class="hero-count"><strong>{len(listings)}</strong> items to discover</div></div>
   </div></header>
   <main class="wrap">
+    <div class="catalog-tabs" role="tablist" aria-label="Catalog views">
+      <button type="button" role="tab" id="tab-list" aria-selected="true" aria-controls="panel-list" tabindex="0">Item list</button>
+      <button type="button" role="tab" id="tab-discover" aria-selected="false" aria-controls="panel-discover" tabindex="-1">Discover visually</button>
+    </div>
+    <div id="panel-list" role="tabpanel" aria-labelledby="tab-list">
     <section id="browse"><div class="section-heading"><div><span class="eyebrow">The collection</span><h2>Find your next favorite</h2><p>Each listing shows its condition and asking price.</p></div></div>
       <div class="filter-bar">{filters}</div>
       <p class="results" id="results-count" aria-live="polite">{len(listings)} {"item" if len(listings) == 1 else "items"}</p>
@@ -1229,11 +1278,46 @@ def catalog_page(owner_username: str) -> str:
       <details class="owner-tools" id="owner-tools"><summary>Table view &amp; owner label tools</summary><div class="table-scroll">{table_and_print}</div></details>
     </section>
     <section id="sale-dates"><div class="section-heading"><div><span class="eyebrow">Come say hello</span><h2>Garage-sale dates</h2><p>Addresses are shown during active sales.</p></div></div><div class="events">{event_section}</div></section>
+    </div>
+    <section id="panel-discover" role="tabpanel" aria-labelledby="tab-discover" hidden>{discovery_content}</section>
   </main>
   <footer><div class="wrap">Local finds, thoughtfully listed. Availability and prices may change.</div></footer>
   {script}
+  {discovery_script}
   <script>
+    const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+    function activateTab(tab) {{
+      tabs.forEach((current) => {{
+        const active = current === tab;
+        current.setAttribute("aria-selected", String(active));
+        current.tabIndex = active ? 0 : -1;
+        document.getElementById(current.getAttribute("aria-controls")).hidden = !active;
+      }});
+      requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+    }}
+    tabs.forEach((tab, index) => {{
+      tab.addEventListener("click", () => activateTab(tab));
+      tab.addEventListener("keydown", (event) => {{
+        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+        event.preventDefault();
+        const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 :
+          (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+        tabs[next].focus();
+        activateTab(tabs[next]);
+      }});
+    }});
+    document.querySelectorAll('.nav-links a[href^="#"]').forEach((link) => {{
+      link.addEventListener("click", () => activateTab(tabs[0]));
+    }});
     document.addEventListener("click", (event) => {{
+      const itemLink = event.target.closest("#panel-discover a[href]");
+      if (itemLink && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey &&
+          new URL(itemLink.href).pathname === window.location.pathname) {{
+        event.preventDefault();
+        window.location.href = itemLink.href;
+        window.location.reload();
+        return;
+      }}
       const button = event.target.closest("[data-gallery]");
       if (!button) return;
       const gallery = button.closest(".photo-area").querySelector(".item-photos");
