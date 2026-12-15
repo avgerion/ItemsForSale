@@ -180,6 +180,26 @@
     .print-label-text strong { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; flex-shrink: 1; }
     .print-label-price { font-size: 15pt; font-weight: 700; line-height: 1.1; white-space: nowrap; flex-shrink: 0; }
     .print-label-number { font-size: 7pt; flex-shrink: 0; }
+    @media (min-width: 701px) {
+      .layout:has(#view-inventory.active) { max-width: none; }
+      #view-inventory > .content-grid { grid-template-columns: minmax(0, 1fr); }
+      #inventory-table-wrap { max-height: clamp(220px, calc(100vh - 430px), 720px); overflow: auto; }
+      #inventory-table { min-width: 920px; table-layout: fixed; white-space: normal; }
+      #inventory-table th { position: sticky; top: 0; z-index: 1; }
+      #inventory-table td { vertical-align: top; overflow-wrap: anywhere; }
+      #inventory-table th:nth-child(1) { width: 52px; }
+      #inventory-table th:nth-child(3) { width: 100px; }
+      #inventory-table th:nth-child(4) { width: 110px; }
+      #inventory-table th:nth-child(5) { width: 82px; }
+      #inventory-table th:nth-child(6) { width: 78px; }
+      #inventory-table th:nth-child(7) { width: 105px; }
+      #inventory-table th:nth-child(8) { width: 280px; }
+      #inventory-table .row-actions { white-space: nowrap; }
+    }
+    @media (min-width: 1051px) {
+      #view-inventory .inventory-details { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 18px; }
+      #view-inventory .inventory-details > .panel + .panel { margin-top: 0; }
+    }
     @page { size: letter; margin: 0; }
     @media print {
       body { margin: 0; }
@@ -340,10 +360,10 @@
                   <select class="control" id="item-status-filter" aria-label="Filter by status"><option value="">All statuses</option><option value="available">Available</option><option value="reserved">Reserved</option><option value="sold">Sold</option><option value="hidden">Hidden</option></select>
                 </div>
                 <div class="form-actions"><button class="button" type="button" id="select-filtered">Select filtered items</button><button class="button" type="button" id="print-selected">Print selected</button></div>
-                <div class="table-wrap"><table><thead><tr><th>Select</th><th>Item</th><th>Category</th><th>Condition</th><th>Available</th><th>Price</th><th>Status</th><th>Actions</th></tr></thead><tbody id="items"></tbody></table><div class="empty" id="items-empty" hidden>No items match these filters.</div></div>
+                <div class="table-wrap" id="inventory-table-wrap" role="region" aria-label="Inventory items" tabindex="0"><table id="inventory-table"><thead><tr><th>Select</th><th>Item</th><th>Category</th><th>Condition</th><th>Available</th><th>Price</th><th>Status</th><th>Actions</th></tr></thead><tbody id="items"></tbody></table><div class="empty" id="items-empty" hidden>No items match these filters.</div></div>
               </div>
             </section>
-            <div>
+            <div class="inventory-details">
               <section class="panel" id="item-editor-panel">
                 <div class="panel-head"><div><h2 class="panel-title" id="item-legend">Add an item</h2><p class="panel-description">Product details and sale price</p></div><button class="button button-icon" type="button" id="reset" aria-label="Clear form">×</button></div>
                 <div class="panel-body">
