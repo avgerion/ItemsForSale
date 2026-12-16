@@ -85,6 +85,10 @@
     .metric-label { color: var(--muted); font-size: 11px; font-weight: 570; }
     .metric-value { display: block; margin-top: 9px; font-size: 26px; font-weight: 720; letter-spacing: -.045em; }
     .metric-foot { color: #9a9fa7; font-size: 10px; margin-top: 4px; }
+    .inventory-values { margin-bottom: 18px; }
+    .value-metrics { margin-bottom: 0; }
+    .inventory-values .metric-value { overflow-wrap: anywhere; }
+    .inventory-value-total { margin: 0 0 16px; }
     .content-grid { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(280px, .8fr); align-items: start; gap: 18px; }
     .panel { overflow: hidden; }
     .panel + .panel { margin-top: 18px; }
@@ -289,6 +293,19 @@
             <article class="metric"><span class="metric-label">Units available</span><strong class="metric-value" id="metric-units">—</strong><span class="metric-foot">Not reserved or sold</span></article>
             <article class="metric"><span class="metric-label">Upcoming sale events</span><strong class="metric-value" id="metric-events">—</strong><span class="metric-foot">Dates on your calendar</span></article>
           </div>
+          <section class="panel inventory-values">
+            <div class="panel-head"><div><h2 class="panel-title">Potential sale value</h2><p class="panel-description">Asking prices × unsold quantities; not guaranteed proceeds.</p></div></div>
+            <div class="panel-body">
+              <div class="inventory-value-total"><span class="metric-label">All unsold inventory</span><strong class="metric-value" id="value-total">—</strong><span class="metric-foot" id="value-total-units">—</span></div>
+              <div class="metrics value-metrics">
+                <article class="metric"><span class="metric-label">Public &amp; available</span><strong class="metric-value" id="value-public">—</strong><span class="metric-foot" id="value-public-units">—</span></article>
+                <article class="metric"><span class="metric-label">Drafts</span><strong class="metric-value" id="value-draft">—</strong><span class="metric-foot" id="value-draft-units">—</span></article>
+                <article class="metric"><span class="metric-label">Hidden</span><strong class="metric-value" id="value-hidden">—</strong><span class="metric-foot" id="value-hidden-units">—</span></article>
+                <article class="metric"><span class="metric-label">Reserved / held</span><strong class="metric-value" id="value-reserved">—</strong><span class="metric-foot" id="value-reserved-units">—</span></article>
+              </div>
+              <p class="selection-hint">Total includes reserved units, drafts, and hidden items; sold units are excluded. Subtotals overlap and should not be added together.</p>
+            </div>
+          </section>
           <div class="content-grid">
             <section class="panel">
               <div class="panel-head"><div><h2 class="panel-title">Recently updated</h2><p class="panel-description">Your latest inventory changes</p></div><button class="button button-small" data-go="inventory">View inventory</button></div>
@@ -825,6 +842,28 @@
       return badge;
     }
 
+    function renderInventoryValues() {
+      const groups = {
+        total: (item) => item.quantity - item.sold_quantity,
+        public: (item) => item.is_published && ["available", "reserved"].includes(item.availability) ? item.available_quantity : 0,
+        draft: (item) => !item.is_published ? item.quantity - item.sold_quantity : 0,
+        hidden: (item) => item.availability === "hidden" ? item.quantity - item.sold_quantity : 0,
+        reserved: (item) => item.reserved_quantity,
+      };
+      for (const [name, quantity] of Object.entries(groups)) {
+        let cents = 0n;
+        let units = 0;
+        for (const item of ui.items) {
+          const count = quantity(item);
+          const [dollars, fraction] = item.asking_price.toFixed(2).split(".");
+          cents += (BigInt(dollars) * 100n + BigInt(fraction)) * BigInt(count);
+          units += count;
+        }
+        $(`value-${name}`).textContent = `$${(cents / 100n).toLocaleString("en-US")}.${String(cents % 100n).padStart(2, "0")}`;
+        $(`value-${name}-units`).textContent = `${units.toLocaleString("en-US")} ${units === 1 ? "unit" : "units"}`;
+      }
+    }
+
     function appendAction(cell, label, handler, className = "") {
       const button = document.createElement("button");
       button.type = "button";
@@ -920,6 +959,7 @@
       $("metric-total").textContent = ui.items.length;
       $("metric-published").textContent = ui.items.filter((item) => item.is_published && ["available", "reserved"].includes(item.availability)).length;
       $("metric-units").textContent = ui.items.reduce((sum, item) => sum + item.available_quantity, 0);
+      renderInventoryValues();
       renderRecent();
     }
 

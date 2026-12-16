@@ -128,6 +128,8 @@ Inventory's **Delete** action permanently removes a listing, its photos, label, 
 
 ### Inventory labels and sales
 
+The private **Overview** shows potential sale value at asking prices for all unsold units, including reserved units, drafts, and hidden items. Public and available, draft, hidden, and reserved subtotals include unit counts; these groups can overlap and should not be added together. Values are estimates, not guaranteed proceeds.
+
 Each listing has a unique, permanent inventory number, separate from a manufacturer's UPC. Existing listings receive numbers when the updated database first starts. All units in a listing share its number; print as many copies as needed. Back up the database before upgrading and keep the updated database in backups: restoring a backup from before numbers were assigned can make later-printed labels unrecognizable.
 
 In **Inventory**, sort by added or modified date, select listings individually or select all filtered listings, and choose **Print selected**. Selections persist across filters; **Clear selection** clears them. Choose either copies per selected listing or one label per remaining unit (available and reserved, excluding sold); sold-out listings are skipped in the latter mode. Quantities are read when previewing, and a preview is limited to 100 listings and 500 labels. The public catalog also offers owner sign-in and printing for an item or selected rows; private inventory is still accessible only to authorized users. Select a 2-by-2, 4-by-6, or 4-by-8 grid (columns by rows), or enter a custom grid, margins, gaps, copies, and starting position. These presets are grid counts, not guaranteed dimensions for a particular label product: match the settings to your stock. If the price or inventory number does not fit, choose a larger label. Preview on US Letter paper, print at **actual size / 100%**, disable fit-to-page and browser headers/footers, and test alignment on plain paper before using labels. The printer must support the configured printable margins.
@@ -235,4 +237,10 @@ Workspace-scoped archives exclude registered accounts, invitations, and electron
 
 ```powershell
 python -m pytest -q
+```
+
+The overview's JavaScript calculation tests also require Node.js 18 or newer:
+
+```powershell
+node --test tests\test_overview.js
 ```
