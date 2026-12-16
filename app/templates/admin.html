@@ -457,8 +457,10 @@
         </section>
 
         <section class="section" id="view-labels">
-          <div class="page-heading"><div><p class="eyebrow">Labels</p><h1>Print inventory labels</h1><p class="subheading">Select items in Inventory, then configure a US Letter sheet.</p></div></div>
+          <div class="page-heading"><div><p class="eyebrow">Labels</p><h1>Print inventory labels</h1><p class="subheading">Select items here or in Inventory, then configure a US Letter sheet.</p></div></div>
           <section class="panel"><div class="panel-body">
+            <div class="form-actions"><button class="button" type="button" id="select-pending-labels">Select items needing labels</button></div>
+            <details><summary id="pending-label-count">0 items need labels</summary><ul id="pending-label-list"></ul></details>
             <p id="label-selection">No items selected.</p>
             <div class="form-grid">
               <label class="field">Sheet layout<select class="control" id="label-preset"><option value="2,2">2 columns × 2 rows</option><option value="4,6">4 columns × 6 rows</option><option value="4,8">4 columns × 8 rows</option><option value="custom">Custom</option></select></label>
@@ -597,6 +599,7 @@
     const ui = { items: [], devices: [], categories: [], subcategories: [], events: [], intakes: [], providers: [], backupStatus: null, systemUpdateStatus: null, workspaces: [], workspace: "", activeIntake: null, selectedFieldSources: {}, selectedItem: null, noticeTimer: null };
     const labelSelection = new Set();
     let labelRevision = 0;
+    let previewedLabels = [];
     const saleCamera = { stream: null, detector: null, running: false, item: null, generation: 0 };
     const fieldNames = ["name", "category", "subcategory", "finish", "brand", "model", "manufacturer_part_number", "barcode", "condition", "quantity", "reserved_quantity", "sold_quantity", "asking_price", "availability", "storage_location", "description", "private_notes", "is_published"];
 
@@ -1686,6 +1689,7 @@
       $("catalog-contact-phone").value = contact.contact_phone;
       $("catalog-contact-email").value = contact.contact_email;
       ui.items = items;
+      renderPendingLabels();
       ui.devices = devices;
       ui.categories = categories;
       ui.subcategories = subcategories;
@@ -2355,6 +2359,7 @@
 
     function invalidateLabels() {
       labelRevision++;
+      previewedLabels = [];
       $("label-selection").textContent = `${labelSelection.size} item(s) selected.`;
       $("inventory-selection").textContent = `${labelSelection.size} item(s) selected. Selections remain when filters change.`;
       $("label-print-button").disabled = true;
@@ -2363,6 +2368,27 @@
       $("label-preview").replaceChildren();
       $("print-output").replaceChildren();
     }
+
+    function renderPendingLabels() {
+      const pending = ui.items.filter((item) => item.label_pending);
+      $("pending-label-count").textContent = `${pending.length} item(s) need labels`;
+      $("select-pending-labels").disabled = pending.length === 0;
+      const list = $("pending-label-list");
+      list.replaceChildren();
+      pending.forEach((item) => {
+        const entry = document.createElement("li");
+        entry.textContent = `${item.name} (${item.item_number})`;
+        list.appendChild(entry);
+      });
+    }
+
+    $("select-pending-labels").addEventListener("click", () => {
+      const pending = ui.items.filter((item) => item.label_pending &&
+        ($("label-quantity-mode").value !== "remaining" || item.quantity > item.sold_quantity));
+      if (!pending.length) { notify("No items needing labels have remaining units.", true); return; }
+      openLabels(pending.slice(0, 100).map((item) => item.id));
+      if (pending.length > 100) notify("Selected the first 100 eligible items needing labels. Print them before selecting the rest.");
+    });
 
     function openLabels(ids) {
       labelSelection.clear();
@@ -2490,11 +2516,38 @@
           return element.scrollWidth > element.clientWidth || text.bottom > label.bottom + 0.1 || text.right > label.right + 0.1 || text.bottom > container.bottom + 0.1;
         });
         if (clipped) throw new Error("The price or inventory number does not fit. Choose a larger label.");
+        previewedLabels = labels.filter((_, index) => counts[index] > 0)
+          .map((label) => ({ id: label.id, updated_at: label.updated_at }));
         $("label-print-button").disabled = false;
       } catch (error) { notify(error.message, true); }
       finally { button.disabled = false; }
     });
-    $("label-print-button").addEventListener("click", () => window.print());
+    $("label-print-button").addEventListener("click", () => {
+      const printed = previewedLabels;
+      const workspace = ui.workspace;
+      const revision = labelRevision;
+      $("label-print-button").disabled = true;
+      window.addEventListener("afterprint", async () => {
+        if (workspace !== ui.workspace) return;
+        if (!window.confirm("Did the labels print successfully? Only confirmed labels will be removed from the needs-labels list.")) {
+          if (revision === labelRevision) $("label-print-button").disabled = false;
+          return;
+        }
+        try {
+          const result = await api("/api/admin/labels/confirm", { method: "POST", body: JSON.stringify({ items: printed }) });
+          if (workspace !== ui.workspace) return;
+          await refreshData();
+          notify(result.changed.length
+            ? `${result.confirmed.length} item(s) confirmed. ${result.changed.length} changed since preview and still need labels.`
+            : `${result.confirmed.length} item(s) confirmed as printed.`);
+        } catch (error) {
+          notify(`Could not record printed labels: ${error.message}`, true);
+        } finally {
+          if (workspace === ui.workspace && revision === labelRevision) $("label-print-button").disabled = false;
+        }
+      }, { once: true });
+      window.print();
+    });
 
     function stopSaleCamera() {
       saleCamera.generation++;

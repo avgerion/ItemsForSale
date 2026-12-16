@@ -230,6 +230,15 @@ class LabelSelection(BaseModel):
     item_ids: list[str] = Field(min_length=1, max_length=100)
 
 
+class PrintedLabel(BaseModel):
+    id: str
+    updated_at: str = Field(min_length=1, max_length=80)
+
+
+class PrintedLabels(BaseModel):
+    items: list[PrintedLabel] = Field(min_length=1, max_length=100)
+
+
 class LabelLookup(BaseModel):
     item_number: str = Field(min_length=1, max_length=80)
 
@@ -418,6 +427,7 @@ def item_record(row: sqlite3.Row, *, include_private: bool) -> dict:
                 "manufacturer_part_number": row["manufacturer_part_number"],
                 "private_notes": row["private_notes"],
                 "storage_location": row["storage_location"],
+                "label_pending": row["label_printed_version"] != row["updated_at"],
             }
         )
     return record
@@ -962,6 +972,7 @@ def render_catalog_page(owner_username: str, *, discover_all: bool) -> str:
     contacts = []
     table_contacts = []
     label_links = []
+    item_links = []
     first_contact = catalog_contact(owner_username)
     if first_contact is None:
         first_contact = next(
@@ -969,6 +980,8 @@ def render_catalog_page(owner_username: str, *, discover_all: bool) -> str:
             None,
         )
     for item in listings:
+        item_url = f"/catalog/{quote(owner_username, safe='')}#item-{quote(item['id'], safe='')}"
+        item_links.append(f'<a href="{html.escape(item_url, quote=True)}">{html.escape(item["name"])}</a>')
         label_url = f"/manage?owner={quote(owner_username, safe='')}&print_item={quote(item['id'], safe='')}"
         label_links.append(
             f'<a href="{html.escape(label_url, quote=True)}" '
@@ -998,6 +1011,7 @@ def render_catalog_page(owner_username: str, *, discover_all: bool) -> str:
         data={
             "photo": photo,
             "name": names,
+            "item_link": item_links,
             "brand": [item["brand"] for item in listings],
             "model": [item["model"] for item in listings],
             "category": [item["category"] for item in listings],
@@ -1098,7 +1112,7 @@ def render_catalog_page(owner_username: str, *, discover_all: bool) -> str:
         view=view,
         columns=[
             TableColumn(field="photo", title="", width=90, formatter=HTMLTemplateFormatter(template="<%= value %>")),
-            TableColumn(field="name", title="Item", width=240),
+            TableColumn(field="item_link", title="Item", width=240, formatter=HTMLTemplateFormatter(template="<%= value %>")),
             TableColumn(field="category", title="Category", width=120),
             TableColumn(field="condition", title="Condition", width=150),
             TableColumn(field="price", title="Price", width=100),
@@ -1155,7 +1169,7 @@ def render_catalog_page(owner_username: str, *, discover_all: bool) -> str:
             f'<div class="photo-area"><div class="item-photos" tabindex="0" aria-label="Photos for {html.escape(item["name"], quote=True)}">{pictures}</div>{gallery_controls}</div>'
             f'<div class="card-content"><div class="card-topline"><span class="category-label">{html.escape(classification)}</span>'
             f'<span class="stock-label">{item["available_quantity"]} available</span></div>'
-            f'<h3>{html.escape(item["name"])}</h3>'
+            f'<h3><a href="/catalog/{quote(owner_username, safe="")}#item-{quote(item["id"], safe="")}">{html.escape(item["name"])}</a></h3>'
             f'{meta}'
             f'<div class="price-row"><strong>${item["asking_price"]:.2f}</strong><span>{html.escape(item["condition_label"])}</span></div>'
             f'<p class="item-description">{html.escape(item["description"])}</p>'
@@ -2227,9 +2241,33 @@ def print_labels(
                 "name": row["name"],
                 "price": money_from_cents(row["asking_price_cents"]),
                 "remaining_quantity": row["quantity"] - row["sold_quantity"],
+                "updated_at": row["updated_at"],
                 "image": base64.b64encode(output.getvalue()).decode("ascii"),
             })
     return labels
+
+
+@app.post("/api/admin/labels/confirm")
+def confirm_printed_labels(
+    selection: PrintedLabels, request: Request, username: Annotated[str, Depends(require_admin)]
+) -> dict:
+    owner = workspace_owner(username, request)
+    if len({item.id for item in selection.items}) != len(selection.items):
+        raise HTTPException(status_code=422, detail="Select each listing only once")
+    confirmed, changed = [], []
+    with connect_db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        for item in selection.items:
+            row = fetch_item(connection, item.id, owner)
+            if row["updated_at"] != item.updated_at:
+                changed.append(item.id)
+            else:
+                connection.execute(
+                    "UPDATE items SET label_printed_version = ? WHERE id = ? AND owner_username = ?",
+                    (item.updated_at, item.id, owner),
+                )
+                confirmed.append(item.id)
+    return {"confirmed": confirmed, "changed": changed}
 
 
 @app.post("/api/admin/labels/lookup")
@@ -2635,7 +2673,7 @@ def update_photo_visibility(
     with connect_db() as connection:
         photo = connection.execute(
             """
-            SELECT item_photos.kind FROM item_photos
+            SELECT item_photos.kind, item_photos.item_id, item_photos.is_public FROM item_photos
             JOIN items ON items.id = item_photos.item_id
             WHERE item_photos.id = ? AND items.owner_username = ?
             """,
@@ -2652,6 +2690,11 @@ def update_photo_visibility(
             """,
             (int(is_public), photo_id, owner),
         )
+        if bool(photo["is_public"]) != is_public:
+            connection.execute(
+                "UPDATE items SET updated_at = ? WHERE id = ? AND owner_username = ?",
+                (timestamp(), photo["item_id"], owner),
+            )
     return {"id": photo_id, "is_public": is_public}
 
 
@@ -2687,6 +2730,10 @@ async def upload_item_photo(
                 """,
                 (photo_id, item_id, kind, filename, file.content_type, int(is_public), timestamp()),
             )
+            connection.execute(
+                "UPDATE items SET updated_at = ? WHERE id = ? AND owner_username = ?",
+                (timestamp(), item_id, owner),
+            )
         except Exception:
             destination.unlink(missing_ok=True)
             raise
@@ -2709,7 +2756,7 @@ def delete_photo(
     with connect_db() as connection:
         row = connection.execute(
             """
-            SELECT item_photos.filename FROM item_photos
+            SELECT item_photos.filename, item_photos.item_id FROM item_photos
             JOIN items ON items.id = item_photos.item_id
             WHERE item_photos.id = ? AND items.owner_username = ?
             """,
@@ -2723,6 +2770,10 @@ def delete_photo(
               AND item_id IN (SELECT id FROM items WHERE owner_username = ?)
             """,
             (photo_id, owner),
+        )
+        connection.execute(
+            "UPDATE items SET updated_at = ? WHERE id = ? AND owner_username = ?",
+            (timestamp(), row["item_id"], owner),
         )
         (UPLOAD_DIR / row["filename"]).unlink(missing_ok=True)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

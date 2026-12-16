@@ -102,11 +102,15 @@ def discovery_view(listings: list[dict]) -> tuple[str, str]:
         widget.js_on_change("value", callback)
     source.selected.js_on_change("indices", CustomJS(args=dict(source=source), code="""
         const selected = new Set(source.selected.indices);
-        document.querySelectorAll(".discover-card").forEach((card, i) => {
+        const grid = document.querySelector(".discover-grid");
+        const cards = source.data.name.map((_, i) => document.getElementById(`discover-item-${i}`));
+        cards.forEach((card, i) => {
             card.classList.toggle("is-selected", selected.has(i));
         });
+        cards.filter((_, i) => selected.has(i)).forEach((card) => grid.appendChild(card));
+        cards.filter((_, i) => !selected.has(i)).forEach((card) => grid.appendChild(card));
         const hint = document.getElementById("discover-selection");
-        hint.textContent = selected.size ? "Selected on the chart — highlighted below." : "Tap a dot to highlight its item below.";
+        hint.textContent = selected.size ? "Selected on the chart — highlighted at the top below." : "Tap a dot to highlight its item below.";
     """))
     script, divs = components([search, category, owner, condition, price, plot])
     controls = "".join(f'<div class="filter-field">{div}</div>' for div in divs[:5])

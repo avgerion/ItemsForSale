@@ -728,7 +728,9 @@ def test_scratch_and_dent_migration_preserves_existing_items_and_references(tmp_
     monkeypatch.setattr(database, "UPLOAD_DIR", tmp_path / "uploads")
     monkeypatch.setattr(database, "INTAKE_UPLOAD_DIR", tmp_path / "intake")
     with sqlite3.connect(database.DB_PATH) as connection:
-        connection.executescript(database.SCHEMA.replace(", 'scratch_and_dent'", ""))
+        connection.executescript(
+            database.SCHEMA.replace(", 'scratch_and_dent'", "").replace("    label_printed_version TEXT,\n", "")
+        )
         connection.execute("INSERT INTO categories(id, owner_username, name) VALUES (7, 'owner', 'Lighting')")
         connection.execute(
             """INSERT INTO items(id, owner_username, name, category_id, condition, quantity, availability,
@@ -748,6 +750,7 @@ def test_scratch_and_dent_migration_preserves_existing_items_and_references(tmp_
 
     with database.connect_db() as connection:
         assert connection.execute("SELECT item_number FROM item_labels WHERE item_id = 'existing'").fetchone()[0] == "IFS1-EXISTING"
+        assert connection.execute("SELECT label_printed_version FROM items WHERE id = 'existing'").fetchone()[0] is None
         assert connection.execute("SELECT item_id FROM item_photos WHERE id = 'photo'").fetchone()[0] == "existing"
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
         assert connection.execute(
@@ -2191,6 +2194,8 @@ def test_visual_discovery_includes_only_public_items_from_each_seller(client, ad
     assert 'id="tab-discover"' in page and "Seller light" in page and "Owner light" in page and "Registered drill" in page
     assert f"/catalog/seller#item-{seller['id']}" in page
     assert f"/catalog/owner#item-{own['id']}" in page
+    own_card = page.split('<article class="item-card"', 1)[1].split("</article>", 1)[0]
+    assert f'href="/catalog/owner#item-{own["id"]}"' in own_card
     assert "Seller draft" not in page and "Seller sold" not in page
     assert "Secret seller note" not in page and "Garage / shelf B" not in page
     assert "Private evidence title" not in page and "Private source" not in page
@@ -2445,6 +2450,70 @@ def test_scratch_and_dent_and_remaining_label_quantity(client, admin_headers):
     assert client.patch(
         f"/api/admin/items/{item['id']}", headers=admin_headers, json={"condition": "invalid"},
     ).status_code == 422
+
+
+def test_label_queue_requires_confirmation_and_preserves_newer_edits(client, admin_headers, monkeypatch):
+    item = create_item(client, admin_headers)
+    other = create_item(client, admin_headers, name="Other")
+    assert item["label_pending"] and other["label_pending"]
+    assert "label_pending" not in client.get("/api/public/items").json()[0]
+
+    labels = client.post(
+        "/api/admin/labels/print", headers=admin_headers, json={"item_ids": [item["id"], other["id"]]}
+    ).json()
+    versions = [{"id": label["id"], "updated_at": label["updated_at"]} for label in labels]
+    assert all(row["label_pending"] for row in client.get("/api/admin/items", headers=admin_headers).json())
+    assert client.patch(
+        f"/api/admin/items/{other['id']}", headers=admin_headers, json={"asking_price": 17}
+    ).status_code == 200
+    result = client.post("/api/admin/labels/confirm", headers=admin_headers, json={"items": versions})
+    assert result.json() == {"confirmed": [item["id"]], "changed": [other["id"]]}
+    pending = {row["id"]: row["label_pending"] for row in client.get("/api/admin/items", headers=admin_headers).json()}
+    assert pending == {item["id"]: False, other["id"]: True}
+
+    assert client.post("/api/admin/labels/confirm", json={"items": versions}).status_code == 401
+    assert client.post("/api/admin/labels/confirm", headers=admin_headers, json={"items": versions * 2}).status_code == 422
+    assert client.patch(f"/api/admin/items/{item['id']}", headers=admin_headers, json={"name": "Changed"}).status_code == 200
+    assert all(row["label_pending"] for row in client.get("/api/admin/items", headers=admin_headers).json())
+
+    monkeypatch.setenv("INVENTORY_USERS", json.dumps({
+        "owner": hash_password("correct horse battery staple 2026"),
+        "seller": hash_password("seller password for testing 2026"),
+    }))
+    seller_headers = {"Authorization": "Basic " + base64.b64encode(b"seller:seller password for testing 2026").decode()}
+    assert client.post("/api/admin/labels/confirm", headers=seller_headers, json={"items": versions}).status_code == 404
+
+
+def test_photo_changes_requeue_printed_item(client, admin_headers):
+    item = create_item(client, admin_headers)
+
+    def confirm_current():
+        label = client.post(
+            "/api/admin/labels/print", headers=admin_headers, json={"item_ids": [item["id"]]}
+        ).json()[0]
+        result = client.post("/api/admin/labels/confirm", headers=admin_headers, json={
+            "items": [{"id": item["id"], "updated_at": label["updated_at"]}]
+        })
+        assert result.json()["confirmed"] == [item["id"]]
+
+    def is_pending():
+        return client.get("/api/admin/items", headers=admin_headers).json()[0]["label_pending"]
+
+    confirm_current()
+    image = io.BytesIO()
+    Image.new("RGB", (5, 5), "blue").save(image, format="PNG")
+    response = client.post(
+        f"/api/admin/items/{item['id']}/photos", headers=admin_headers,
+        data={"kind": "product"}, files={"file": ("photo.png", image.getvalue(), "image/png")},
+    )
+    assert response.status_code == 201 and is_pending()
+    photo_id = response.json()["id"]
+    confirm_current()
+    assert client.patch(f"/api/admin/photos/{photo_id}?is_public=true", headers=admin_headers).status_code == 200
+    assert is_pending()
+    confirm_current()
+    assert client.delete(f"/api/admin/photos/{photo_id}", headers=admin_headers).status_code == 204
+    assert is_pending()
 
 
 def test_inventory_labels_print_decode_and_keep_identity(client, admin_headers):

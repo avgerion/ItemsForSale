@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS items (
     is_published INTEGER NOT NULL DEFAULT 0 CHECK (is_published IN (0, 1)),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    label_printed_version TEXT,
     CHECK (reserved_quantity + sold_quantity <= quantity)
 );
 
@@ -267,6 +268,8 @@ def initialize_database() -> None:
         for column in ("subcategory", "finish"):
             if column not in item_columns:
                 connection.execute(f"ALTER TABLE items ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+        if "label_printed_version" not in item_columns:
+            connection.execute("ALTER TABLE items ADD COLUMN label_printed_version TEXT")
         _upgrade_item_conditions(connection)
         intake_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(assisted_intakes)")
