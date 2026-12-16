@@ -75,7 +75,7 @@ SYSTEM_UPDATE_SUDO = Path("/usr/bin/sudo")
 SYSTEM_UPDATE_SERVICE = "items-for-sale-update.service"
 SYSTEM_UPDATE_SUPPORTED = os.name == "posix"
 
-Condition = Literal["new_sealed", "open_box", "used_good", "used_fair", "for_parts_untested"]
+Condition = Literal["new_sealed", "open_box", "used_good", "used_fair", "for_parts_untested", "scratch_and_dent"]
 Availability = Literal["available", "reserved", "sold", "hidden"]
 PhotoKind = Literal["product", "package", "barcode"]
 CONDITION_LABELS = {
@@ -84,6 +84,7 @@ CONDITION_LABELS = {
     "used_good": "Used/good",
     "used_fair": "Used/fair",
     "for_parts_untested": "For parts/untested",
+    "scratch_and_dent": "Scratch and dent",
 }
 AVAILABILITY_LABELS = {
     "available": "Available",
@@ -2225,6 +2226,7 @@ def print_labels(
                 "item_number": row["item_number"],
                 "name": row["name"],
                 "price": money_from_cents(row["asking_price_cents"]),
+                "remaining_quantity": row["quantity"] - row["sold_quantity"],
                 "image": base64.b64encode(output.getvalue()).decode("ascii"),
             })
     return labels

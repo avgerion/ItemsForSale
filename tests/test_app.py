@@ -720,6 +720,43 @@ def test_legacy_category_uniqueness_migrates_without_breaking_item_references(tm
         assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
 
 
+def test_scratch_and_dent_migration_preserves_existing_items_and_references(tmp_path, monkeypatch):
+    monkeypatch.setenv("INVENTORY_USERS", "")
+    monkeypatch.setattr(database, "DEFAULT_OWNER", "owner")
+    monkeypatch.setattr(database, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(database, "DB_PATH", tmp_path / "inventory.sqlite3")
+    monkeypatch.setattr(database, "UPLOAD_DIR", tmp_path / "uploads")
+    monkeypatch.setattr(database, "INTAKE_UPLOAD_DIR", tmp_path / "intake")
+    with sqlite3.connect(database.DB_PATH) as connection:
+        connection.executescript(database.SCHEMA.replace(", 'scratch_and_dent'", ""))
+        connection.execute("INSERT INTO categories(id, owner_username, name) VALUES (7, 'owner', 'Lighting')")
+        connection.execute(
+            """INSERT INTO items(id, owner_username, name, category_id, condition, quantity, availability,
+               asking_price_cents, created_at, updated_at)
+               VALUES ('existing', 'owner', 'Lamp', 7, 'open_box', 1, 'available', 500, '2026-01-01', '2026-01-01')"""
+        )
+        connection.execute("INSERT INTO item_labels(item_id, item_number) VALUES ('existing', 'IFS1-EXISTING')")
+        connection.execute(
+            """INSERT INTO item_photos(id, item_id, kind, filename, media_type, created_at)
+               VALUES ('photo', 'existing', 'product', 'photo.jpg', 'image/jpeg', '2026-01-01')"""
+        )
+        connection.execute("CREATE INDEX test_item_name_idx ON items(name)")
+        connection.execute("CREATE TRIGGER test_item_trigger AFTER UPDATE ON items BEGIN SELECT 1; END")
+
+    database.initialize_database()
+    database.initialize_database()
+
+    with database.connect_db() as connection:
+        assert connection.execute("SELECT item_number FROM item_labels WHERE item_id = 'existing'").fetchone()[0] == "IFS1-EXISTING"
+        assert connection.execute("SELECT item_id FROM item_photos WHERE id = 'photo'").fetchone()[0] == "existing"
+        assert connection.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert connection.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE name IN ('test_item_name_idx', 'test_item_trigger')"
+        ).fetchone()[0] == 2
+        connection.execute("UPDATE items SET condition = 'scratch_and_dent' WHERE id = 'existing'")
+        assert connection.execute("SELECT condition FROM items WHERE id = 'existing'").fetchone()[0] == "scratch_and_dent"
+
+
 def test_database_initialization_creates_category_sets_for_configured_workspaces(tmp_path, monkeypatch):
     monkeypatch.setattr(database, "DATA_DIR", tmp_path)
     monkeypatch.setattr(database, "DB_PATH", tmp_path / "inventory.sqlite3")
@@ -2387,6 +2424,29 @@ def test_identifier_photo_decodes_qr_and_reports_ocr_failure(client, admin_heade
     ).status_code == 401
 
 
+def test_scratch_and_dent_and_remaining_label_quantity(client, admin_headers):
+    item = create_item(
+        client, admin_headers, condition="scratch_and_dent", quantity=5, reserved_quantity=2, sold_quantity=1,
+    )
+    assert item["condition_label"] == "Scratch and dent"
+    listing = client.get("/api/public/items").json()[0]
+    assert listing["condition"] == "scratch_and_dent"
+    assert listing["condition_label"] == "Scratch and dent"
+    assert "Scratch and dent" in client.get("/").text
+    labels = client.post("/api/admin/labels/print", headers=admin_headers, json={"item_ids": [item["id"]]})
+    assert labels.status_code == 200
+    assert labels.json()[0]["remaining_quantity"] == 4
+    assert client.patch(
+        f"/api/admin/items/{item['id']}", headers=admin_headers, json={"condition": "open_box"},
+    ).json()["condition_label"] == "Open box"
+    assert client.patch(
+        f"/api/admin/items/{item['id']}", headers=admin_headers, json={"condition": "scratch_and_dent"},
+    ).json()["condition_label"] == "Scratch and dent"
+    assert client.patch(
+        f"/api/admin/items/{item['id']}", headers=admin_headers, json={"condition": "invalid"},
+    ).status_code == 422
+
+
 def test_inventory_labels_print_decode_and_keep_identity(client, admin_headers):
     item = create_item(client, admin_headers)
     other = create_item(client, admin_headers, name="Second item")
@@ -2403,6 +2463,7 @@ def test_inventory_labels_print_decode_and_keep_identity(client, admin_headers):
     label = labels.json()[0]
     assert label["item_number"] == item["item_number"]
     assert label["price"] == item["asking_price"]
+    assert label["remaining_quantity"] == 3
     image = base64.b64decode(label["image"])
     decoded = client.post(
         "/api/admin/labels/decode",

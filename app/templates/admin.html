@@ -117,6 +117,7 @@
     .field-check { display: flex; align-items: center; gap: 8px; min-height: 34px; color: #5e6872; font-weight: 530; }
     .field-check input { accent-color: var(--accent); }
     .form-actions { display: flex; gap: 8px; padding-top: 4px; }
+    .inventory-selection-actions { flex-wrap: wrap; }
     .selection-hint { color: #9098a1; font-size: 10px; margin: 0 0 12px; }
     .photo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 9px; margin-top: 12px; }
     .photo-card { min-width: 0; padding: 8px; border: 1px solid var(--line); border-radius: 9px; background: #fafbfc; }
@@ -382,8 +383,13 @@
                   <input class="control" id="item-search" type="search" placeholder="Search by item, brand, model, identifier..." aria-label="Search inventory">
                   <select class="control" id="item-category-filter" aria-label="Filter by category"><option value="">All categories</option></select>
                   <select class="control" id="item-status-filter" aria-label="Filter by status"><option value="">All statuses</option><option value="available">Available</option><option value="reserved">Reserved</option><option value="sold">Sold</option><option value="hidden">Hidden</option></select>
+                  <select class="control" id="item-sort" aria-label="Sort inventory">
+                    <option value="updated-desc">Recently modified</option><option value="created-desc">Recently added</option>
+                    <option value="created-asc">Oldest added</option><option value="updated-asc">Oldest modified</option>
+                  </select>
                 </div>
-                <div class="form-actions"><button class="button" type="button" id="select-filtered">Select filtered items</button><button class="button" type="button" id="print-selected">Print selected</button></div>
+                <div class="form-actions inventory-selection-actions"><button class="button" type="button" id="select-filtered">Select filtered items</button><button class="button" type="button" id="clear-label-selection">Clear selection</button><button class="button" type="button" id="print-selected">Print selected</button></div>
+                <p class="selection-hint" id="inventory-selection" aria-live="polite">0 items selected. Selections remain when filters change.</p>
                 <div class="table-wrap" id="inventory-table-wrap" role="region" aria-label="Inventory items" tabindex="0"><table id="inventory-table"><thead><tr><th>Select</th><th>Item</th><th>Category</th><th>Condition</th><th>Available</th><th>Price</th><th>Status</th><th>Actions</th></tr></thead><tbody id="items"></tbody></table><div class="empty" id="items-empty" hidden>No items match these filters.</div></div>
               </div>
             </section>
@@ -397,7 +403,7 @@
                       <label class="field">Category<select class="control" required id="category"></select></label>
                       <label class="field">Subcategory<select class="control" id="subcategory"><option value="">No subcategory</option></select></label>
                       <label class="field">Finish<input class="control" id="finish" list="finish-options" maxlength="120" placeholder="e.g. brushed nickel"><datalist id="finish-options"></datalist></label>
-                      <label class="field">Condition<select class="control" id="condition"><option value="new_sealed">New/sealed</option><option value="open_box">Open box</option><option value="used_good">Used/good</option><option value="used_fair">Used/fair</option><option value="for_parts_untested">For parts/untested</option></select></label>
+                      <label class="field">Condition<select class="control" id="condition"><option value="new_sealed">New/sealed</option><option value="open_box">Open box</option><option value="used_good">Used/good</option><option value="used_fair">Used/fair</option><option value="scratch_and_dent">Scratch and dent</option><option value="for_parts_untested">For parts/untested</option></select></label>
                       <label class="field">Brand<input class="control" id="brand" maxlength="120" placeholder="Optional"></label>
                       <label class="field">Model<input class="control" id="model" maxlength="120" placeholder="Optional"></label>
                       <label class="field">Manufacturer part number<input class="control" id="manufacturer_part_number" maxlength="120" placeholder="Optional"></label>
@@ -456,7 +462,8 @@
             <p id="label-selection">No items selected.</p>
             <div class="form-grid">
               <label class="field">Sheet layout<select class="control" id="label-preset"><option value="2,2">2 columns × 2 rows</option><option value="4,6">4 columns × 6 rows</option><option value="4,8">4 columns × 8 rows</option><option value="custom">Custom</option></select></label>
-              <label class="field">Copies per item<input class="control" type="number" id="label-copies" min="1" max="100" value="1"></label>
+              <label class="field">Labels to print<select class="control" id="label-quantity-mode"><option value="listing">Per selected listing</option><option value="remaining">One per remaining unit</option></select></label>
+              <label class="field" id="label-copies-field">Copies per item<input class="control" type="number" id="label-copies" min="1" max="100" value="1"></label>
               <label class="field">Columns<input class="control" type="number" id="label-columns" min="1" max="12" value="2"></label>
               <label class="field">Rows<input class="control" type="number" id="label-rows" min="1" max="20" value="2"></label>
               <label class="field">Left margin (in)<input class="control" type="number" id="label-left" min="0" max="4" step="0.01" value="0.25"></label>
@@ -467,8 +474,10 @@
               <label class="field">Vertical gap (in)<input class="control" type="number" id="label-gap-y" min="0" max="2" step="0.01" value="0"></label>
               <label class="field">First label position on first sheet<input class="control" type="number" id="label-start" min="1" value="1"></label>
             </div>
+            <p class="selection-hint">Remaining units include reserved units but exclude sold units. Quantities are checked when you preview; sold-out listings receive no labels in this mode.</p>
             <p class="selection-hint">Presets specify grid counts, not a particular label manufacturer's dimensions. Match margins and gaps to your label stock. Print at actual size, not “fit to page”.</p>
             <div class="form-actions"><button class="button button-primary" type="button" id="label-preview-button">Preview</button><button class="button" type="button" id="label-print-button" disabled>Print</button></div>
+            <p id="label-preview-summary" role="status" aria-live="polite"></p>
             <div class="label-preview" id="label-preview" hidden></div>
           </div></section>
         </section>
@@ -826,10 +835,14 @@
       const query = $("item-search").value.trim().toLowerCase();
       const category = $("item-category-filter").value;
       const status = $("item-status-filter").value;
-      return ui.items.filter((item) => {
+      const filtered = ui.items.filter((item) => {
         const searchText = [item.name, item.brand, item.model, item.manufacturer_part_number, item.barcode, item.category, item.subcategory, item.finish, item.description, item.storage_location, ...(item.product_links || []).flatMap((link) => [link.store, link.product_number, link.identifier])].join(" ").toLowerCase();
         return (!query || searchText.includes(query)) && (!category || item.category === category) && (!status || item.availability === status);
       });
+      const [field, direction] = $("item-sort").value.split("-");
+      const dateField = field === "created" ? "created_at" : "updated_at";
+      const order = direction === "asc" ? 1 : -1;
+      return filtered.sort((a, b) => order * (Date.parse(a[dateField]) - Date.parse(b[dateField])));
     }
 
     function renderItems() {
@@ -862,6 +875,10 @@
         const evidence = (item.price_evidence || []).map((entry) =>
           `${entry.evidence_type.replaceAll("_", " ")} ${entry.currency} ${entry.amount.toFixed(2)} (${entry.source_name})`);
         meta.textContent = [identity, ...evidence].join(" · ");
+        const dates = document.createElement("div");
+        dates.className = "item-meta";
+        dates.textContent = `Added ${formatDate(item.created_at)} · Modified ${formatDate(item.updated_at)}`;
+        name.appendChild(dates);
         if (item.product_links?.length) {
           const links = document.createElement("div");
           links.className = "item-product-links";
@@ -1661,6 +1678,11 @@
         api("/api/admin/catalog-contact"),
         api("/api/admin/subcategories"),
       ]);
+      const selectedSnapshot = (records) => JSON.stringify([...labelSelection].map((id) => {
+        const item = records.find((record) => record.id === id);
+        return item ? [id, item.name, item.asking_price, item.quantity, item.sold_quantity, item.updated_at] : [id, null];
+      }));
+      if (selectedSnapshot(ui.items) !== selectedSnapshot(items)) invalidateLabels();
       $("catalog-contact-phone").value = contact.contact_phone;
       $("catalog-contact-email").value = contact.contact_email;
       ui.items = items;
@@ -2062,6 +2084,7 @@
     $("item-search").addEventListener("input", renderItems);
     $("item-category-filter").addEventListener("change", renderItems);
     $("item-status-filter").addEventListener("change", renderItems);
+    $("item-sort").addEventListener("change", renderItems);
     $("add-store-reference").addEventListener("click", () => addStoreReference());
 
     $("item-form").addEventListener("submit", async (event) => {
@@ -2333,7 +2356,9 @@
     function invalidateLabels() {
       labelRevision++;
       $("label-selection").textContent = `${labelSelection.size} item(s) selected.`;
+      $("inventory-selection").textContent = `${labelSelection.size} item(s) selected. Selections remain when filters change.`;
       $("label-print-button").disabled = true;
+      $("label-preview-summary").textContent = "";
       $("label-preview").hidden = true;
       $("label-preview").replaceChildren();
       $("print-output").replaceChildren();
@@ -2349,6 +2374,11 @@
 
     $("select-filtered").addEventListener("click", () => {
       filteredItems().forEach((item) => labelSelection.add(item.id));
+      invalidateLabels();
+      renderItems();
+    });
+    $("clear-label-selection").addEventListener("click", () => {
+      labelSelection.clear();
       invalidateLabels();
       renderItems();
     });
@@ -2370,6 +2400,10 @@
       }
       invalidateLabels();
     });
+    $("label-quantity-mode").addEventListener("change", () => {
+      $("label-copies-field").hidden = $("label-quantity-mode").value === "remaining";
+      invalidateLabels();
+    });
     ["label-columns", "label-rows"].forEach((id) => $(id).addEventListener("input", () => {
       $("label-preset").value = "custom";
     }));
@@ -2379,16 +2413,19 @@
     $("label-preview-button").addEventListener("click", async () => {
       const ids = [...labelSelection];
       if (!ids.length || ids.length > 100) { notify("Select between 1 and 100 items.", true); return; }
-      const fields = ["columns", "rows", "copies", "left", "right", "top", "bottom", "gap-x", "gap-y", "start"];
+      const quantityMode = $("label-quantity-mode").value;
+      const fields = ["columns", "rows", "left", "right", "top", "bottom", "gap-x", "gap-y", "start"];
+      if (quantityMode === "listing") fields.push("copies");
       const values = {};
       for (const field of fields) {
         const input = $(`label-${field}`);
         if (!input.checkValidity() || input.value.trim() === "") { notify(`Check the ${field} value.`, true); return; }
         values[field] = Number(input.value);
       }
-      const { columns, rows, copies, left, right, top, bottom, start } = values;
+      const { columns, rows, left, right, top, bottom, start } = values;
+      const copies = quantityMode === "listing" ? values.copies : 1;
       const gapX = values["gap-x"], gapY = values["gap-y"];
-      if (![columns, rows, copies, start].every(Number.isInteger) || start > columns * rows || ids.length * copies > 500) {
+      if (![columns, rows, copies, start].every(Number.isInteger) || start > columns * rows || (quantityMode === "listing" && ids.length * copies > 500)) {
         notify("Use whole numbers, a valid starting position, and no more than 500 labels.", true); return;
       }
       const width = (8.5 - left - right - (columns - 1) * gapX) / columns;
@@ -2397,6 +2434,7 @@
         notify("This layout does not fit the sheet or leaves less than 0.6 inches for the QR code.", true); return;
       }
       const button = $("label-preview-button");
+      invalidateLabels();
       const revision = labelRevision;
       const workspace = ui.workspace;
       $("label-print-button").disabled = true;
@@ -2404,11 +2442,22 @@
       try {
         const labels = await api("/api/admin/labels/print", { method: "POST", body: JSON.stringify({ item_ids: ids }) });
         if (revision !== labelRevision || workspace !== ui.workspace) return;
+        const counts = labels.map((label) => quantityMode === "remaining" ? label.remaining_quantity : copies);
+        if (!counts.every((count) => Number.isSafeInteger(count) && count >= 0)) {
+          throw new Error("Could not determine remaining quantities. Refresh and try again.");
+        }
+        const total = counts.reduce((sum, count) => sum + count, 0);
+        if (total > 500) throw new Error("The selection exceeds the 500-label limit. Select fewer items.");
+        const skipped = labels.filter((label, index) => counts[index] === 0).map((label) => label.name);
+        const summary = `${total} label(s) for ${labels.length - skipped.length} listing(s).` +
+          (skipped.length ? ` No remaining units; skipped: ${skipped.join(", ")}.` : "");
+        $("label-preview-summary").textContent = summary;
+        if (!total) throw new Error("No selected listings have remaining units to label.");
         const output = $("print-output");
         output.replaceChildren();
         let index = start - 1;
-        labels.forEach((label) => {
-          for (let count = 0; count < copies; count++, index++) {
+        labels.forEach((label, labelIndex) => {
+          for (let count = 0; count < counts[labelIndex]; count++, index++) {
             const pageIndex = Math.floor(index / (columns * rows));
             while (output.children.length <= pageIndex) {
               const sheet = document.createElement("div");
@@ -2438,7 +2487,7 @@
           const text = element.getBoundingClientRect();
           const label = element.closest(".print-label").getBoundingClientRect();
           const container = element.parentElement.getBoundingClientRect();
-          return element.scrollWidth > element.clientWidth || text.bottom > label.bottom || text.right > label.right || text.bottom > container.bottom;
+          return element.scrollWidth > element.clientWidth || text.bottom > label.bottom + 0.1 || text.right > label.right + 0.1 || text.bottom > container.bottom + 0.1;
         });
         if (clipped) throw new Error("The price or inventory number does not fit. Choose a larger label.");
         $("label-print-button").disabled = false;

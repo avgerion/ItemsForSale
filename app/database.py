@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -44,7 +45,7 @@ CREATE TABLE IF NOT EXISTS items (
     subcategory TEXT NOT NULL DEFAULT '',
     finish TEXT NOT NULL DEFAULT '',
     description TEXT NOT NULL DEFAULT '',
-    condition TEXT NOT NULL CHECK (condition IN ('new_sealed', 'open_box', 'used_good', 'used_fair', 'for_parts_untested')),
+    condition TEXT NOT NULL CHECK (condition IN ('new_sealed', 'open_box', 'used_good', 'used_fair', 'for_parts_untested', 'scratch_and_dent')),
     quantity INTEGER NOT NULL CHECK (quantity >= 1),
     reserved_quantity INTEGER NOT NULL DEFAULT 0 CHECK (reserved_quantity >= 0),
     sold_quantity INTEGER NOT NULL DEFAULT 0 CHECK (sold_quantity >= 0),
@@ -266,6 +267,7 @@ def initialize_database() -> None:
         for column in ("subcategory", "finish"):
             if column not in item_columns:
                 connection.execute(f"ALTER TABLE items ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+        _upgrade_item_conditions(connection)
         intake_columns = {
             row["name"] for row in connection.execute("PRAGMA table_info(assisted_intakes)")
         }
@@ -346,6 +348,53 @@ def create_item_label(connection: sqlite3.Connection, item_id: str) -> str:
         "INSERT INTO item_labels(item_id, item_number) VALUES (?, ?)", (item_id, item_number)
     )
     return item_number
+
+
+def _upgrade_item_conditions(connection: sqlite3.Connection) -> None:
+    schema = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'items'"
+    ).fetchone()["sql"]
+    old_values = "'new_sealed', 'open_box', 'used_good', 'used_fair', 'for_parts_untested'"
+    if "'scratch_and_dent'" in schema or "'for_parts_untested'" not in schema:
+        return
+    old_check = f"condition IN ({old_values})"
+    if old_check not in schema:
+        raise RuntimeError("Cannot upgrade the unrecognized item condition constraint")
+    replacement = schema.replace(old_check, f"condition IN ({old_values}, 'scratch_and_dent')", 1)
+    replacement, count = re.subn(
+        r"^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:items|\"items\"|`items`|\[items\])",
+        "CREATE TABLE items_condition_upgrade", replacement, count=1, flags=re.IGNORECASE,
+    )
+    if count != 1:
+        raise RuntimeError("Cannot upgrade the unrecognized items table definition")
+    connection.commit()
+    connection.execute("PRAGMA foreign_keys = OFF")
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        current_schema = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'items'"
+        ).fetchone()["sql"]
+        if "'scratch_and_dent'" in current_schema:
+            connection.commit()
+            return
+        if current_schema != schema:
+            raise RuntimeError("The items table changed during the condition migration")
+        objects = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE tbl_name = 'items' AND type IN ('index', 'trigger') AND sql IS NOT NULL"
+        ).fetchall()
+        connection.execute(replacement)
+        connection.execute("INSERT INTO items_condition_upgrade SELECT * FROM items")
+        connection.execute("DROP TABLE items")
+        connection.execute("ALTER TABLE items_condition_upgrade RENAME TO items")
+        for obj in objects:
+            connection.execute(obj["sql"])
+        if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise sqlite3.IntegrityError("Item condition migration would leave invalid foreign keys")
+        connection.commit()
+    finally:
+        if connection.in_transaction:
+            connection.rollback()
+        connection.execute("PRAGMA foreign_keys = ON")
 
 
 def _upgrade_item_product_links(connection: sqlite3.Connection) -> None:
