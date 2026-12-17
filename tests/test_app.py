@@ -1139,7 +1139,7 @@ def test_orange_sticker_intake_is_private_and_number_is_saved_only_on_confirmati
     assert client.get(f"/api/admin/intakes/{intake['id']}", headers=admin_headers).json()["home_depot_product_number"] == ""
     saved = client.patch(
         f"/api/admin/intakes/{intake['id']}",
-        json={"home_depot_product_number": "1001653734"},
+        json={"home_depot_product_number": "1001653734", "lowes_product_number": "2887500"},
         headers=admin_headers,
     )
     assert saved.json()["home_depot_product_number"] == "1001653734"
@@ -1150,11 +1150,20 @@ def test_orange_sticker_intake_is_private_and_number_is_saved_only_on_confirmati
     draft = client.post(
         f"/api/admin/intakes/{intake['id']}/create-draft",
         headers=admin_headers,
-        json={"item": {"name": "Reviewed sticker", "category": "Tools", "condition": "open_box", "asking_price": 5}},
+        json={
+            "item": {"name": "Reviewed sticker", "category": "Tools", "condition": "open_box", "asking_price": 5},
+            "selected_product_links": [{
+                "store": "lowes",
+                "identifier": "2887500",
+                "product_url": "https://www.lowes.com/pd/example/2887500",
+            }],
+        },
     )
     assert draft.status_code == 201, draft.text
     assert draft.json()["is_published"] is False
     assert any(link["product_number"] == "1001653734" for link in draft.json()["product_links"])
+    assert any(link["product_number"] == "2887500" for link in draft.json()["product_links"])
+    assert any(link["product_url"] == "https://www.lowes.com/pd/example/2887500" for link in draft.json()["product_links"])
     assert not any(item["name"] == "Reviewed sticker" for item in client.get("/api/public/items").json())
 
 

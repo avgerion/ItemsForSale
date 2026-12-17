@@ -87,3 +87,139 @@ test("sticker scan shows editable searches and copies only a confirmed input", a
   section.children[4].click();
   assert.equal(field.value, "1001653735");
 });
+
+test("intake review offers a draft action without provider results", async () => {
+  const start = template.indexOf("    function renderIntakeReview(");
+  const end = template.indexOf("    async function openPhotoEditor(", start);
+  assert.ok(start !== -1 && end !== -1);
+  class Element {
+    constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this.dataset = {}; this.elements = {}; this.value = ""; }
+    append(...children) { children.forEach((child) => this.appendChild(child)); }
+    appendChild(child) {
+      this.children.push(child);
+      if (this.tag === "form" && child.children) {
+        child.children.filter((input) => input.name).forEach((input) => { this.elements[input.name] = input; });
+      }
+      return child;
+    }
+    replaceChildren(...children) { this.children = children; }
+    addEventListener(name, callback) { this.listeners[name] = callback; }
+    querySelectorAll() { return []; }
+  }
+  const content = new Element("div");
+  const elements = { "intake-review-content": content, "intake-review-meta": new Element("div") };
+  const intake = { id: "intake", barcode: "", manufacturer_part_number: "", lowes_product_number: "", home_depot_product_number: "", photos: [], candidates: [], expires_at: 2000000000 };
+  let started;
+  const context = {
+    $: (id) => elements[id],
+    document: { createElement: (tag) => new Element(tag), createTextNode: (text) => text },
+    ui: { items: [], providers: [] },
+    formatDate: () => "date",
+    startIntakeDraft: async (value) => { started = value; },
+    appendAction: () => {},
+    notify: () => {},
+    encodeURIComponent,
+    intake,
+  };
+  vm.runInNewContext(`${template.slice(start, end)}\nrenderIntakeReview(intake);`, context);
+  const actions = content.children.find((child) => child.className === "intake-actions");
+  const button = actions.children.find((child) => child.textContent === "Continue to private draft");
+  assert.ok(button);
+  await button.listeners.click();
+  assert.equal(started, intake);
+  intake.home_depot_product_number = "1001653734";
+  vm.runInNewContext("renderIntakeReview(intake);", context);
+  const descendants = (element) => [element, ...(element.children || []).flatMap((child) =>
+    typeof child === "object" ? descendants(child) : []
+  )];
+  assert.ok(descendants(content).some((element) =>
+    element.href === "https://www.lowes.com/search?searchTerm=1001653734"
+  ));
+});
+
+test("intake draft saves edited identifiers and submits a checked retailer link", async () => {
+  const start = template.indexOf("    function readIntakeIdentifiers(");
+  const end = template.indexOf("    async function refreshData()", start);
+  assert.ok(start !== -1 && end !== -1);
+  const link = {
+    dataset: { store: "lowes", identifier: "2887500" },
+    closest: () => ({ querySelector: () => ({ value: "https://www.lowes.com/pd/example/2887500" }) }),
+  };
+  let submit;
+  const elements = {
+    "intake-review-content": {
+      querySelectorAll: (selector) => selector === "input[data-product-match]:checked" ? [link] : [],
+    },
+    "item-form": { addEventListener: (event, handler) => { submit = handler; } },
+    "item-id": { value: "" },
+    "item-intake-id": {}, "item-legend": {}, "save-item": {},
+    "barcode": {}, "manufacturer_part_number": {},
+    "is_published": { checked: true },
+    "item-editor-panel": { scrollIntoView() {} },
+  };
+  const calls = [];
+  const intake = { id: "intake", barcode: "", manufacturer_part_number: "", lowes_product_number: "", home_depot_product_number: "", candidates: [] };
+  const identifiers = { barcode: "12345678", manufacturer_part_number: "MP-1", lowes_product_number: "2887500", home_depot_product_number: "" };
+  const context = {
+    $: (id) => elements[id],
+    ui: { activeIntake: null, selectedFieldSources: {} },
+    FormData: class { constructor(form) { this.form = form; } get(name) { return this.form[name]; } },
+    api: async (url, options) => {
+      calls.push({ url, options });
+      return options.method === "PATCH" ? { ...intake, ...JSON.parse(options.body) } : {};
+    },
+    resetItemForm: () => {},
+    renderSubcategoryOptions: () => {},
+    showView: (view) => calls.push({ view }),
+    refreshData: async () => {},
+    fieldNames: [],
+    notify: () => {},
+    encodeURIComponent,
+  };
+  const sandbox = { ...context, intake, identifiers };
+  await vm.runInNewContext(`${template.slice(start, end)}\nstartIntakeDraft(intake, identifiers);`, sandbox);
+  assert.equal(calls[0].url, "/api/admin/intakes/intake");
+  assert.equal(JSON.parse(calls[0].options.body).lowes_product_number, "2887500");
+  assert.equal(elements.barcode.value, "12345678");
+  assert.equal(elements.manufacturer_part_number.value, "MP-1");
+  assert.equal(elements["item-intake-id"].value, "intake");
+  assert.equal(elements.is_published.checked, false);
+  assert.equal(elements.is_published.disabled, true);
+  assert.deepEqual(calls[1], { view: "inventory" });
+  const submitStart = template.indexOf('    $("item-form").addEventListener("submit"');
+  const submitEnd = template.indexOf("    const camera =", submitStart);
+  assert.ok(submitStart !== -1 && submitEnd !== -1);
+  vm.runInNewContext(template.slice(submitStart, submitEnd), sandbox);
+  await submit({ preventDefault() {} });
+  assert.equal(calls[2].url, "/api/admin/intakes/intake/create-draft");
+  assert.deepEqual(JSON.parse(calls[2].options.body).selected_product_links, [{
+    store: "lowes", identifier: "2887500", product_url: "https://www.lowes.com/pd/example/2887500",
+  }]);
+});
+
+test("intake draft preserves selected provider fields and stops if identifier saving fails", async () => {
+  const start = template.indexOf("    function readIntakeIdentifiers(");
+  const end = template.indexOf("    async function refreshData()", start);
+  const checkbox = { dataset: { candidateId: "candidate", fieldName: "barcode" } };
+  const elements = {
+    "intake-review-content": { querySelectorAll: () => [checkbox] },
+    "item-intake-id": {}, "item-legend": {}, "save-item": {}, "barcode": {}, "manufacturer_part_number": {},
+    "is_published": {}, "item-editor-panel": { scrollIntoView() {} },
+  };
+  const intake = { id: "intake", barcode: "manual", manufacturer_part_number: "", lowes_product_number: "", home_depot_product_number: "", candidates: [{ id: "candidate", fields: { barcode: "suggested" } }] };
+  const ui = { activeIntake: null, selectedFieldSources: {} };
+  const context = {
+    $: (id) => elements[id], ui,
+    FormData: class { constructor(form) { this.form = form; } get(name) { return this.form[name]; } },
+    api: async () => { throw new Error("Save failed"); },
+    resetItemForm: () => {}, renderSubcategoryOptions: () => {}, showView: () => {}, notify: () => {},
+    encodeURIComponent, intake,
+  };
+  vm.runInNewContext(`${template.slice(start, end)}\napplyIntakeSuggestions(intake);`, context);
+  assert.equal(elements.barcode.value, "suggested");
+  assert.equal(ui.selectedFieldSources.barcode, "candidate");
+  elements["item-intake-id"].value = "";
+  context.identifiers = { barcode: "changed", manufacturer_part_number: "", lowes_product_number: "", home_depot_product_number: "" };
+  await assert.rejects(vm.runInNewContext("startIntakeDraft(intake, identifiers);", context), /Save failed/);
+  assert.equal(elements["item-intake-id"].value, "");
+});

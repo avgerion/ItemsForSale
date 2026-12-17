@@ -1207,18 +1207,12 @@
       identifiers.appendChild(saveIdentifiers);
       identifiers.addEventListener("submit", async (event) => {
         event.preventDefault();
-        const formData = new FormData(identifiers);
         const submit = identifiers.querySelector("button[type=submit]");
         submit.disabled = true;
         try {
           const updated = await api(`/api/admin/intakes/${encodeURIComponent(intake.id)}`, {
             method: "PATCH",
-            body: JSON.stringify({
-              barcode: String(formData.get("barcode") || "").trim(),
-              manufacturer_part_number: String(formData.get("manufacturer_part_number") || "").trim(),
-              lowes_product_number: String(formData.get("lowes_product_number") || "").trim(),
-              home_depot_product_number: String(formData.get("home_depot_product_number") || "").trim(),
-            }),
+            body: JSON.stringify(readIntakeIdentifiers(identifiers)),
           });
           ui.activeIntake = updated;
           await refreshData();
@@ -1251,6 +1245,7 @@
       addIdentifier(intake.manufacturer_part_number, "MPN");
       addIdentifier(intake.lowes_product_number, "Lowe's product number", "lowes");
       addIdentifier(intake.home_depot_product_number, "Home Depot product number", "home_depot");
+      addIdentifier(intake.home_depot_product_number, "Home Depot product number", "lowes");
       intake.candidates.forEach((candidate) => {
         addIdentifier(candidate.fields.barcode, "Suggested barcode");
         addIdentifier(candidate.fields.manufacturer_part_number, "Suggested MPN");
@@ -1496,15 +1491,19 @@
           label.append(checkbox, text);
           content.appendChild(label);
         }));
-
-        const apply = document.createElement("button");
-        apply.type = "button";
-        apply.className = "button button-primary";
-        apply.textContent = "Use checked fields in draft form";
-        apply.addEventListener("click", () => applyIntakeSuggestions(intake));
-        content.appendChild(apply);
       }
 
+      const apply = document.createElement("button");
+      apply.type = "button";
+      apply.className = "button button-primary";
+      apply.textContent = "Continue to private draft";
+      apply.addEventListener("click", async () => {
+        apply.disabled = true;
+        try {
+          await startIntakeDraft(intake, identifiers);
+        } catch (error) { notify(error.message, true); }
+        finally { apply.disabled = false; }
+      });
       const discard = document.createElement("button");
       discard.type = "button";
       discard.className = "button button-danger";
@@ -1523,7 +1522,7 @@
       });
       const actions = document.createElement("div");
       actions.className = "intake-actions";
-      actions.appendChild(discard);
+      actions.append(apply, discard);
       content.appendChild(actions);
     }
 
@@ -1755,12 +1754,33 @@
       }
     }
 
+    function readIntakeIdentifiers(identifiers) {
+      const data = new FormData(identifiers);
+      return Object.fromEntries(
+        ["barcode", "manufacturer_part_number", "lowes_product_number", "home_depot_product_number"]
+          .map((name) => [name, String(data.get(name) || "").trim()])
+      );
+    }
+
+    async function startIntakeDraft(intake, identifiers) {
+      const values = readIntakeIdentifiers(identifiers);
+      const changed = Object.entries(values).some(([name, value]) => value !== intake[name]);
+      const updated = changed
+        ? await api(`/api/admin/intakes/${encodeURIComponent(intake.id)}`, {
+            method: "PATCH",
+            body: JSON.stringify(values),
+          })
+        : intake;
+      applyIntakeSuggestions(updated);
+    }
+
     function applyIntakeSuggestions(intake) {
       const selected = [...$("intake-review-content").querySelectorAll("input[data-field-name]:checked")];
-      if (!selected.length) { notify("Select at least one suggested field first.", true); return; }
       resetItemForm();
       ui.activeIntake = intake;
       ui.selectedFieldSources = {};
+      $("barcode").value = intake.barcode;
+      $("manufacturer_part_number").value = intake.manufacturer_part_number;
       selected.forEach((checkbox) => {
         const candidate = intake.candidates.find((row) => row.id === checkbox.dataset.candidateId);
         const field = checkbox.dataset.fieldName;
