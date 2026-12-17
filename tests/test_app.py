@@ -1114,6 +1114,12 @@ def test_orange_sticker_ocr_and_missing_sticker(monkeypatch):
     Image.new("RGB", (800, 600), "white").save(image, format="PNG")
     with pytest.raises(ProviderError, match="No orange sticker"):
         orange_sticker.scan_orange_sticker(image.getvalue())
+    def failed_ocr(*args, **kwargs):
+        raise RuntimeError("timeout")
+
+    monkeypatch.setattr(pytesseract, "image_to_string", failed_ocr)
+    with pytest.raises(ProviderError, match="timed out or failed"):
+        orange_sticker.scan_orange_sticker(orange_sticker_photo())
 
 
 def test_orange_sticker_intake_is_private_and_number_is_saved_only_on_confirmation(client, admin_headers, monkeypatch):
@@ -1140,6 +1146,16 @@ def test_orange_sticker_intake_is_private_and_number_is_saved_only_on_confirmati
     assert client.post(
         f"/api/admin/intakes/{intake['id']}/photos/not-a-photo/orange-sticker", headers=admin_headers
     ).status_code == 404
+    client.post("/api/admin/categories", headers=admin_headers, json={"name": "Tools"})
+    draft = client.post(
+        f"/api/admin/intakes/{intake['id']}/create-draft",
+        headers=admin_headers,
+        json={"item": {"name": "Reviewed sticker", "category": "Tools", "condition": "open_box", "asking_price": 5}},
+    )
+    assert draft.status_code == 201, draft.text
+    assert draft.json()["is_published"] is False
+    assert any(link["product_number"] == "1001653734" for link in draft.json()["product_links"])
+    assert not any(item["name"] == "Reviewed sticker" for item in client.get("/api/public/items").json())
 
 
 def test_intake_manual_identifiers_and_sequential_live_provider_runs(client, admin_headers, monkeypatch):

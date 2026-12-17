@@ -14,10 +14,10 @@ def _sticker_bounds(image: Image.Image) -> tuple[int, int, int, int]:
     preview = image.copy()
     preview.thumbnail((600, 600))
     width, height = preview.size
-    pixels = preview.convert("RGB").getdata()
+    pixels = preview.convert("RGB").tobytes()
     mask = bytearray(
         1 if r > 210 and 50 < g < 220 and r - g > 35 and r - b > 140 and g - b > 60 else 0
-        for r, g, b in pixels
+        for r, g, b in zip(pixels[::3], pixels[1::3], pixels[2::3])
     )
     best: tuple[int, int, int, int, int] | None = None
     for index in range(len(mask)):

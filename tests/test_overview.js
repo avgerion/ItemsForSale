@@ -45,3 +45,45 @@ test("empty inventory and large totals remain exact", () => {
   assert.equal(result["value-total"], "$99,999,999,990,000.00");
   assert.equal(result["value-total-units"], "1,000,000 units");
 });
+
+test("sticker scan shows editable searches and copies only a confirmed input", async () => {
+  const start = template.indexOf("    async function scanOrangeSticker(");
+  const end = template.indexOf("    function applyIntakeSuggestions(", start);
+  assert.ok(start !== -1 && end !== -1);
+  class Element {
+    constructor(tag) { this.tag = tag; this.children = []; this.listeners = {}; this.style = {}; }
+    append(...children) { this.children.push(...children); }
+    appendChild(child) { this.children.push(child); return child; }
+    replaceChildren(...children) { this.children = children; }
+    addEventListener(name, callback) { this.listeners[name] = callback; }
+    focus() {}
+  }
+  const field = new Element("input");
+  field.value = "";
+  const editor = new Element("div");
+  editor.parentElement = { querySelector: () => field };
+  const context = {
+    $: () => editor,
+    document: { createElement: (tag) => new Element(tag), createTextNode: (text) => text },
+    api: async () => ({ warning: "", results: [{ number: "1001653734", crop: "abc" }] }),
+    appendAction: (parent, label, handler) => {
+      const button = new Element("button");
+      button.textContent = label;
+      button.click = handler;
+      parent.appendChild(button);
+    },
+    notify: () => {},
+    encodeURIComponent,
+  };
+  await vm.runInNewContext(`${template.slice(start, end)}\nscanOrangeSticker({id: "intake"}, {id: "photo"});`, context);
+  const section = editor.children[1];
+  const input = section.children[2].children[1];
+  const links = section.children[3];
+  assert.equal(links.children[1].href, "https://www.lowes.com/search?searchTerm=1001653734");
+  assert.equal(field.value, "");
+  input.value = "1001653735";
+  input.listeners.input();
+  assert.equal(links.children[1].href, "https://www.lowes.com/search?searchTerm=1001653735");
+  section.children[4].click();
+  assert.equal(field.value, "1001653735");
+});

@@ -1709,7 +1709,7 @@
           const image = document.createElement("img");
           image.src = `data:image/png;base64,${result.crop}`;
           image.alt = `Orange sticker number crop, orientation ${index + 1}`;
-          image.style.cssText = "display:block;max-width:100%;margin:8px 0;image-rendering:auto";
+          image.style.cssText = "display:block;width:100%;max-width:480px;height:auto;margin:8px 0";
           const label = document.createElement("label");
           label.className = "field";
           label.append(document.createTextNode("Suggested Home Depot number (verify or correct)"));
