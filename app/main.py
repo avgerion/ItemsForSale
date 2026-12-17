@@ -52,6 +52,7 @@ from .database import DEFAULT_OWNER, INTAKE_UPLOAD_DIR, UPLOAD_DIR, connect_db, 
 from .esl import router as esl_router
 from .images import read_valid_image
 from .monitoring import router as monitoring_router
+from .orange_sticker import scan_orange_sticker
 from .providers import ProviderError, provider_statuses, run_provider
 from .security import (
     SESSION_COOKIE,
@@ -1840,6 +1841,33 @@ def get_intake_photo(
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Intake photo file not found") from exc
     return Response(content, media_type=photo["media_type"], headers={"X-Content-Type-Options": "nosniff"})
+
+
+@app.post("/api/admin/intakes/{intake_id}/photos/{photo_id}/orange-sticker")
+def scan_intake_orange_sticker(
+    intake_id: str,
+    photo_id: str,
+    request: Request,
+    username: Annotated[str, Depends(require_admin)],
+) -> dict:
+    purge_expired_intakes()
+    owner = workspace_owner(username, request)
+    with connect_db() as connection:
+        intake_record(connection, intake_id, owner)
+        photo = connection.execute(
+            "SELECT filename FROM assisted_intake_photos WHERE intake_id = ? AND id = ?",
+            (intake_id, photo_id),
+        ).fetchone()
+        if photo is None:
+            raise HTTPException(status_code=404, detail="Intake photo not found")
+    try:
+        data = (INTAKE_UPLOAD_DIR / photo["filename"]).read_bytes()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Intake photo file not found") from exc
+    try:
+        return scan_orange_sticker(data)
+    except ProviderError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.post("/api/admin/intakes/{intake_id}/lookup")

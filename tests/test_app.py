@@ -17,9 +17,9 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from PIL import Image
+from PIL import Image, ImageDraw
 
-from app import database
+from app import database, orange_sticker
 from app.main import app
 from app import providers
 from app.providers import ProviderError, _normalize_upcitemdb, provider_statuses, run_provider
@@ -1073,6 +1073,73 @@ def test_intake_stages_private_photos_without_running_a_provider(client, admin_h
     assert photo["url"].startswith("/api/admin/intakes/")
     assert client.get(photo["url"]).status_code == 401
     assert client.get(photo["url"], headers=admin_headers).content == image_bytes.getvalue()
+
+
+def orange_sticker_photo(rotation=0):
+    image = Image.new("RGB", (800, 600), (190, 150, 90))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((200, 150, 600, 410), fill=(255, 130, 20))
+    draw.rectangle((225, 316, 280, 330), fill=(30, 20, 10))
+    image = image.rotate(rotation, expand=True)
+    output = io.BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_orange_sticker_crop_handles_rotations_without_ocr(monkeypatch, rotation):
+    monkeypatch.setattr(orange_sticker, "_tesseract_path", lambda: None)
+    result = orange_sticker.scan_orange_sticker(orange_sticker_photo(rotation))
+    assert "unavailable" in result["warning"]
+    assert len(result["results"]) == 2
+    assert all(not crop["number"] for crop in result["results"])
+    crops = [
+        Image.open(io.BytesIO(base64.b64decode(crop["crop"]))).convert("L")
+        for crop in result["results"]
+    ]
+    assert any(min(crop.getextrema()) < 50 for crop in crops)
+
+
+def test_orange_sticker_ocr_and_missing_sticker(monkeypatch):
+    import pytesseract
+
+    monkeypatch.setattr(orange_sticker, "_tesseract_path", lambda: "test-tesseract")
+    monkeypatch.setattr(pytesseract.pytesseract, "tesseract_cmd", "test-tesseract")
+    readings = iter(["1001653734\n", ""])
+    monkeypatch.setattr(pytesseract, "image_to_string", lambda *args, **kwargs: next(readings))
+    result = orange_sticker.scan_orange_sticker(orange_sticker_photo())
+    assert result["warning"] == ""
+    assert [crop["number"] for crop in result["results"]] == ["1001653734", ""]
+    image = io.BytesIO()
+    Image.new("RGB", (800, 600), "white").save(image, format="PNG")
+    with pytest.raises(ProviderError, match="No orange sticker"):
+        orange_sticker.scan_orange_sticker(image.getvalue())
+
+
+def test_orange_sticker_intake_is_private_and_number_is_saved_only_on_confirmation(client, admin_headers, monkeypatch):
+    monkeypatch.setattr(orange_sticker, "_tesseract_path", lambda: None)
+    intake = client.post("/api/admin/intakes", json={}, headers=admin_headers).json()
+    photo = client.post(
+        f"/api/admin/intakes/{intake['id']}/photos",
+        headers=admin_headers,
+        data={"kind": "package"},
+        files={"file": ("sticker.png", orange_sticker_photo(), "image/png")},
+    ).json()
+    url = f"/api/admin/intakes/{intake['id']}/photos/{photo['id']}/orange-sticker"
+    assert client.post(url).status_code == 401
+    response = client.post(url, headers=admin_headers)
+    assert response.status_code == 200, response.text
+    assert "unavailable" in response.json()["warning"]
+    assert client.get(f"/api/admin/intakes/{intake['id']}", headers=admin_headers).json()["home_depot_product_number"] == ""
+    saved = client.patch(
+        f"/api/admin/intakes/{intake['id']}",
+        json={"home_depot_product_number": "1001653734"},
+        headers=admin_headers,
+    )
+    assert saved.json()["home_depot_product_number"] == "1001653734"
+    assert client.post(
+        f"/api/admin/intakes/{intake['id']}/photos/not-a-photo/orange-sticker", headers=admin_headers
+    ).status_code == 404
 
 
 def test_intake_manual_identifiers_and_sequential_live_provider_runs(client, admin_headers, monkeypatch):

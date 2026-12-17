@@ -1168,6 +1168,7 @@
         photoChoice.append(photoCheckbox, photoChoiceText);
         figure.append(image, caption, photoChoice);
         appendAction(figure, "Crop / rotate", () => openPhotoEditor(intake, photo));
+        appendAction(figure, "Scan orange sticker", () => scanOrangeSticker(intake, photo));
         photoGrid.appendChild(figure);
       });
       content.appendChild(photoGrid);
@@ -1688,6 +1689,70 @@
         ui.activeIntake = intake;
         renderIntakeReview(intake);
       } catch (error) { notify(error.message, true); }
+    }
+
+    async function scanOrangeSticker(intake, photo) {
+      const editor = $("intake-photo-editor");
+      editor.replaceChildren();
+      editor.textContent = "Scanning orange sticker locally…";
+      try {
+        const result = await api(`/api/admin/intakes/${encodeURIComponent(intake.id)}/photos/${encodeURIComponent(photo.id)}/orange-sticker`, { method: "POST" });
+        editor.replaceChildren();
+        const note = document.createElement("p");
+        note.className = "selection-hint";
+        note.textContent = `${result.warning ? `${result.warning} ` : ""}Check both orientations and correct the number before searching or saving. Searches do not confirm a product match.`;
+        editor.appendChild(note);
+        result.results.forEach((result, index) => {
+          const section = document.createElement("div");
+          const heading = document.createElement("strong");
+          heading.textContent = `Orientation ${index + 1}`;
+          const image = document.createElement("img");
+          image.src = `data:image/png;base64,${result.crop}`;
+          image.alt = `Orange sticker number crop, orientation ${index + 1}`;
+          image.style.cssText = "display:block;max-width:100%;margin:8px 0;image-rendering:auto";
+          const label = document.createElement("label");
+          label.className = "field";
+          label.append(document.createTextNode("Suggested Home Depot number (verify or correct)"));
+          const number = document.createElement("input");
+          number.className = "control";
+          number.value = result.number;
+          number.maxLength = 80;
+          label.appendChild(number);
+          const links = document.createElement("div");
+          links.className = "row-actions";
+          function updateLinks() {
+            links.replaceChildren();
+            const value = number.value.trim();
+            if (!value) return;
+            [
+              ["Home Depot", `https://www.homedepot.com/s/${encodeURIComponent(value)}`],
+              ["Lowe's", `https://www.lowes.com/search?searchTerm=${encodeURIComponent(value)}`],
+            ].forEach(([name, url]) => {
+              const link = document.createElement("a");
+              link.href = url;
+              link.target = "_blank";
+              link.rel = "noopener noreferrer";
+              link.textContent = `Test ${name} search`;
+              links.appendChild(link);
+            });
+          }
+          number.addEventListener("input", updateLinks);
+          updateLinks();
+          section.append(heading, image, label, links);
+          appendAction(section, "Use number in intake", () => {
+            const value = number.value.trim();
+            if (!value) { notify("Enter or correct a number first.", true); return; }
+            const field = editor.parentElement.querySelector('input[name="home_depot_product_number"]');
+            field.value = value;
+            field.focus();
+            notify("Number copied to Home Depot field. Select Save identifiers to keep it.");
+          });
+          editor.appendChild(section);
+        });
+      } catch (error) {
+        editor.textContent = `Sticker scan failed: ${error.message}`;
+        notify(error.message, true);
+      }
     }
 
     function applyIntakeSuggestions(intake) {
