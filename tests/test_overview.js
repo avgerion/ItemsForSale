@@ -86,6 +86,16 @@ test("sticker scan shows editable searches and copies only a confirmed input", a
   assert.equal(links.children[1].href, "https://www.lowes.com/search?searchTerm=1001653735");
   section.children[4].click();
   assert.equal(field.value, "1001653735");
+  context.api = async () => ({ warning: "", results: [{
+    number: "", alternatives: ["1014884161", "101488416"], crop: "abc",
+  }] });
+  await vm.runInNewContext(`${template.slice(start, end)}\nscanOrangeSticker({id: "intake"}, {id: "photo"});`, context);
+  const ambiguous = editor.children[1];
+  const ambiguousInput = ambiguous.children[2].children[1];
+  assert.equal(ambiguousInput.value, "");
+  ambiguous.children[5].click();
+  assert.equal(ambiguousInput.value, "1014884161");
+  assert.equal(ambiguous.children[3].children[1].href, "https://www.lowes.com/search?searchTerm=1014884161");
 });
 
 test("intake review offers a draft action without provider results", async () => {

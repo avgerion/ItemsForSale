@@ -1738,6 +1738,18 @@
           number.addEventListener("input", updateLinks);
           updateLinks();
           section.append(heading, image, label, links);
+          if (result.alternatives?.length) {
+            const warning = document.createElement("p");
+            warning.className = "selection-hint";
+            warning.textContent = "OCR readings differ. Compare them with the crop or enter the correct number.";
+            section.appendChild(warning);
+            result.alternatives.forEach((value) => {
+              appendAction(section, `Use OCR reading ${value}`, () => {
+                number.value = value;
+                updateLinks();
+              });
+            });
+          }
           appendAction(section, "Use number in intake", () => {
             const value = number.value.trim();
             if (!value) { notify("Enter or correct a number first.", true); return; }

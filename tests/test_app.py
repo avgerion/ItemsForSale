@@ -1100,18 +1100,41 @@ def test_orange_sticker_crop_handles_rotations_without_ocr(monkeypatch, rotation
     assert any(min(crop.getextrema()) < 50 for crop in crops)
 
 
+@pytest.mark.parametrize("color", [(180, 50, 5), (105, 35, 3), (200, 170, 0), (165, 80, 35)])
+def test_sticker_detects_dim_or_yellow_labels_and_keeps_last_digit(monkeypatch, color):
+    image = Image.new("RGB", (800, 600), (245, 165, 80))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 480, 799, 590), fill=(220, 95, 0))
+    draw.rectangle((200, 150, 600, 410), fill=color)
+    draw.rectangle((317, 317, 326, 330), fill=(0, 0, 0))
+    bounds = orange_sticker._sticker_bounds(image)
+    assert all(abs(actual - expected) <= 6 for actual, expected in zip(bounds, (200, 150, 601, 411)))
+    output = io.BytesIO()
+    image.save(output, format="PNG")
+    monkeypatch.setattr(orange_sticker, "_tesseract_path", lambda: None)
+    result = orange_sticker.scan_orange_sticker(output.getvalue())
+    crop = Image.open(io.BytesIO(base64.b64decode(result["results"][0]["crop"]))).convert("L")
+    right_side = crop.crop((int(crop.width * 0.7), 0, crop.width, crop.height))
+    assert right_side.getextrema()[0] == 0
+
+
 def test_orange_sticker_ocr_and_missing_sticker(monkeypatch):
     import pytesseract
 
     monkeypatch.setattr(orange_sticker, "_tesseract_path", lambda: "test-tesseract")
     monkeypatch.setattr(pytesseract.pytesseract, "tesseract_cmd", "test-tesseract")
-    readings = iter(["1001653734\n", ""])
+    readings = iter(["1001653734-\n", "1001653734", "", ""])
     monkeypatch.setattr(pytesseract, "image_to_string", lambda *args, **kwargs: next(readings))
     result = orange_sticker.scan_orange_sticker(orange_sticker_photo())
     assert result["warning"] == ""
     assert [crop["number"] for crop in result["results"]] == ["1001653734", ""]
+    assert all(not crop["alternatives"] for crop in result["results"])
     image = io.BytesIO()
     Image.new("RGB", (800, 600), "white").save(image, format="PNG")
+    with pytest.raises(ProviderError, match="No orange sticker"):
+        orange_sticker.scan_orange_sticker(image.getvalue())
+    image = io.BytesIO()
+    Image.new("RGB", (800, 600), (165, 95, 30)).save(image, format="PNG")
     with pytest.raises(ProviderError, match="No orange sticker"):
         orange_sticker.scan_orange_sticker(image.getvalue())
     def failed_ocr(*args, **kwargs):
@@ -1120,6 +1143,18 @@ def test_orange_sticker_ocr_and_missing_sticker(monkeypatch):
     monkeypatch.setattr(pytesseract, "image_to_string", failed_ocr)
     with pytest.raises(ProviderError, match="timed out or failed"):
         orange_sticker.scan_orange_sticker(orange_sticker_photo())
+
+
+def test_orange_sticker_disagreeing_ocr_requires_review(monkeypatch):
+    import pytesseract
+
+    monkeypatch.setattr(orange_sticker, "_tesseract_path", lambda: "test-tesseract")
+    monkeypatch.setattr(pytesseract.pytesseract, "tesseract_cmd", "test-tesseract")
+    readings = iter(["1014884161-", "101488416", "", ""])
+    monkeypatch.setattr(pytesseract, "image_to_string", lambda *args, **kwargs: next(readings))
+    result = orange_sticker.scan_orange_sticker(orange_sticker_photo())
+    assert result["results"][0]["number"] == ""
+    assert result["results"][0]["alternatives"] == ["1014884161", "101488416"]
 
 
 def test_orange_sticker_intake_is_private_and_number_is_saved_only_on_confirmation(client, admin_headers, monkeypatch):
